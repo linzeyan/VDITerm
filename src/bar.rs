@@ -761,7 +761,10 @@ fn panel(
             update::State::Found(_) => ("下載並安裝", Action::Update),
             _ => ("檢查更新", Action::Update),
         };
-        if choice(ui, right, name, None, false) {
+        if matches!(shown.update, update::State::Working(_)) {
+            ui.painter().rect_filled(right, ROUND, background);
+            ui.painter().text(right.center(), Align2::CENTER_CENTER, name, regular(), DIM);
+        } else if choice(ui, right, name, None, false) {
             action = Some(act);
         }
         let hint = format!("目前版本 {VERSION}\n{}", shown.update.text());
@@ -1272,6 +1275,10 @@ mod tests {
     fn an_update_is_installed_and_then_used() {
         let mut rig = Rig::new(1, true, Settings::default());
         assert_eq!(rig.choose("檢查更新", None), Some(Action::Update));
+        rig.update = update::State::Working("正在檢查…");
+        rig.draw();
+        rig.draw();
+        assert!(rig.bar.egui.read_response(button_id("檢查更新", None)).is_none(), "it would do nothing");
         rig.update = update::State::Found("9.0.0".into());
         rig.draw();
         assert_eq!(rig.choose("下載並安裝", None), Some(Action::Update));

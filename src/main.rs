@@ -63,6 +63,9 @@ const TOGETHER_BORDER: u32 = 0xf5a623;
 const SMALLEST_PANE: (u16, u16) = (20, 4);
 /// A shell that takes longer than this to start says so.
 const SLOW_START: Duration = Duration::from_millis(500);
+/// In milliseconds. The old window closes then, even if the new one is not there.
+#[cfg(windows)]
+const LONGEST_START: u32 = 60_000;
 /// Between two steps while a selection is held past the edge of its pane.
 const EDGE_STEP: Duration = Duration::from_millis(40);
 /// How many closed tabs can be opened again.
@@ -73,6 +76,7 @@ struct Gui {
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
     screen: Screen,
     bar: Bar,
+    has_icon: bool,
 }
 
 struct Search {
@@ -647,6 +651,10 @@ impl App {
 
     fn paint(&mut self, event_loop: &ActiveEventLoop) {
         let action = self.draw();
+        if let Some(gui) = self.gui.as_mut().filter(|gui| !gui.has_icon) {
+            gui.has_icon = true;
+            show_icon(&gui.window);
+        }
         let window = self.gui.as_ref().map(|gui| gui.window.clone());
         match action {
             Some(Action::Select(tab)) => self.select(tab),
@@ -1388,11 +1396,8 @@ impl ApplicationHandler<Message> for App {
             .with_decorations(false)
             .with_maximized(true);
         #[cfg(windows)]
-        let attributes = {
-            use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
-            let icon = |size: u32| winit::window::Icon::from_resource(1, Some(PhysicalSize::new(size, size))).ok();
-            attributes.with_undecorated_shadow(true).with_window_icon(icon(32)).with_taskbar_icon(icon(256))
-        };
+        let attributes =
+            winit::platform::windows::WindowAttributesExtWindows::with_undecorated_shadow(attributes, true);
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Rc::new(window),
             Err(e) => fatal(&format!("無法開啟視窗：{e}")),
@@ -1409,7 +1414,7 @@ impl ApplicationHandler<Message> for App {
         let family = fonts::default_family();
         let font = if screen.family == family { None } else { fonts::open(&family, false) };
         let bar = Bar::new(font.unwrap_or_else(|| screen.font()), window.scale_factor());
-        self.gui = Some(Gui { window, surface, screen, bar });
+        self.gui = Some(Gui { window, surface, screen, bar, has_icon: false });
         self.resize();
         self.start_files();
         self.start_updates();
@@ -1621,6 +1626,30 @@ fn set_clipboard(text: String) {
     }
 }
 
+/// Only once the window answers: the taskbar asks for the icon soon, and does not ask again.
+#[cfg(windows)]
+fn show_icon(window: &Window) {
+    use winit::platform::windows::{IconExtWindows, WindowExtWindows};
+    let icon = |size: u32| winit::window::Icon::from_resource(1, Some(PhysicalSize::new(size, size))).ok();
+    window.set_window_icon(icon(32));
+    window.set_taskbar_icon(icon(256));
+}
+
+#[cfg(not(windows))]
+fn show_icon(_: &Window) {}
+
+/// Start another VDITerm, and wait for its window. This one has to be in front until then, or Windows puts another
+/// program there.
+fn start_again() -> std::io::Result<()> {
+    let _next = std::process::Command::new(std::env::current_exe()?).spawn()?;
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::io::AsRawHandle;
+        windows_sys::Win32::System::Threading::WaitForInputIdle(_next.as_raw_handle(), LONGEST_START)
+    };
+    Ok(())
+}
+
 fn alert(message: &str) {
     #[cfg(windows)]
     {
@@ -1652,8 +1681,7 @@ fn main() {
     if app.restart {
         // Or the new window would not get the tabs.
         app.store = None;
-        let started = std::env::current_exe().and_then(|program| std::process::Command::new(program).spawn());
-        if let Err(e) = started {
+        if let Err(e) = start_again() {
             alert(&format!("無法重新啟動：{e}"));
         }
     }

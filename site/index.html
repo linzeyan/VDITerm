@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VDITerm：沒有 GPU，打字也不卡的 Windows 終端機</title>
+<meta name="description" content="給沒有 GPU 的 Windows 虛擬桌面用的終端機，可以開 WSL 和 PowerShell。畫面由 CPU 畫，而且只畫有變的格子。">
+<link rel="canonical" href="https://linzeyan.github.io/VDITerm/">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:title" content="VDITerm：沒有 GPU，打字也不卡">
+<meta property="og:description" content="給 Windows 虛擬桌面用的終端機，可以開 WSL 和 PowerShell。">
+<meta property="og:url" content="https://linzeyan.github.io/VDITerm/">
+<meta property="og:image" content="https://linzeyan.github.io/VDITerm/img/share.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#ffb000">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preload" href="font/cubic11.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script src="demo.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">跳到內容</a>
+
+<header class="hero">
+  <nav class="wrap bar" aria-label="網站">
+    <a class="brand" href="./"><img src="icon.svg" alt="" width="36" height="36">VDITerm</a>
+    <a class="source" href="https://github.com/linzeyan/VDITerm">原始碼</a>
+  </nav>
+  <div class="wrap pitch">
+    <h1>沒有 GPU，<br>打字也不卡。</h1>
+    <div class="offer">
+      <p>給 Windows 虛擬桌面（VDI）用的終端機，可以開 WSL 和 PowerShell。畫面由 CPU 畫，而且只畫有變的格子。</p>
+      <a class="download" href="https://github.com/linzeyan/VDITerm/releases/latest">下載 Windows 版</a>
+      <p class="needs">64 位元 Windows，解壓縮就能用。</p>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+  <section class="wrap demo" aria-label="示範">
+    <div class="screen">
+      <canvas aria-hidden="true"></canvas>
+      <input aria-label="在示範的終端機裡打字" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="send" maxlength="120">
+    </div>
+    <div class="status">
+      <p class="count">在上面打幾個字。亮起來的，就是重新畫的格子。</p>
+      <fieldset>
+        <legend>示範怎麼畫</legend>
+        <label><input type="radio" name="how" value="changed" checked><span>只畫有變的</span></label>
+        <label><input type="radio" name="how" value="all"><span>整個畫面都畫</span></label>
+      </fieldset>
+    </div>
+  </section>
+
+  <section class="wrap tabs">
+    <h2>哪個分頁在等你，看分頁就知道</h2>
+    <p class="lead">別的分頁跑完、失敗或停下來問你時，記號會變，工作列圖示也會閃。Claude Code 不用設定就會回報。</p>
+    <ul class="strip">
+      <li><b><svg viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="3.25" fill="none" stroke="#3b8eea" stroke-width="1.5"/></svg>部署</b><span>執行中</span></li>
+      <li><b><svg viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="4" fill="#23d18b"/></svg>建置</b><span>完成</span></li>
+      <li><b><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 1.5l7 7m0-7l-7 7" stroke="#f14c4c" stroke-width="2"/></svg>測試</b><span>失敗</span></li>
+      <li><b><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M5 .5l4.5 8h-9z" fill="#f5a623"/></svg>Claude</b><span>在等你回答</span></li>
+    </ul>
+  </section>
+
+  <section class="wrap">
+    <h2>一個視窗，分成幾格都行</h2>
+    <p class="lead">左右分、上下分，每格各做各的，也可以一次打字送到每一格。搜尋、SSH 主機清單、另存捲動紀錄都有，快捷鍵都能改。</p>
+    <picture>
+      <source media="(max-width: 700px)" srcset="img/window-narrow.webp" width="1150" height="1176">
+      <img src="img/window.webp" width="2240" height="1176" loading="lazy" decoding="async" alt="VDITerm 的視窗分成三格：左邊是 git log，右上是用表格線畫的測試結果，右下是 git diff。上面有五個分頁，各有不同的記號。">
+    </picture>
+  </section>
+
+  <section class="wrap beside">
+    <div>
+      <h2>檔案就在旁邊</h2>
+      <p>左邊的列表跟著 shell 換資料夾。點兩下檔案，路徑就打進窗格；在資料夾上按右鍵，可以直接 cd 過去，或在那裡開新分頁。</p>
+      <p>不需要的時候關掉，就不會讀任何檔案。</p>
+    </div>
+    <img src="img/files.webp" width="1364" height="728" loading="lazy" decoding="async" alt="檔案列表展開 src 資料夾，在 pay 上按右鍵打開選單，有貼上路徑、複製路徑、cd 到這裡、在這裡開新分頁等項目。">
+  </section>
+
+  <section class="wrap pair">
+    <div>
+      <h2>關機了也回得來</h2>
+      <p>分頁、名稱、分割和每一格的資料夾隨時都存著，虛擬桌面突然關機也一樣。下次打開就回到原本的樣子，裡面的程式再執行一次就好。</p>
+    </div>
+    <div>
+      <h2>Windows 的路徑，貼進 WSL 就能用</h2>
+      <p>在檔案總管複製檔案、把檔案拖進來，或複製一段路徑，貼上時都會換成 WSL 的寫法。</p>
+      <dl class="paths">
+        <dt>複製的</dt><dd><code>C:\Users\me\a b.txt</code></dd>
+        <dt>貼上的</dt><dd><code>'/mnt/c/Users/me/a b.txt'</code></dd>
+      </dl>
+    </div>
+  </section>
+
+  <section class="install">
+    <div class="wrap">
+      <h2>安裝</h2>
+      <ol>
+        <li><h3>下載</h3><p>從<a href="https://github.com/linzeyan/VDITerm/releases/latest">最新的發行版</a>下載名稱以 <code>windows-amd64.zip</code> 結尾的檔案。</p></li>
+        <li><h3>解壓縮</h3><p>放在自己能寫入的資料夾，例如「下載」。設定和更新都存在這裡，不要放在 <code>C:\Program Files</code>。</p></li>
+        <li><h3>執行</h3><p>打開 <code>VDITerm.exe</code>。如果出現「Windows 已保護您的電腦」，按「其他資訊」，再按「仍要執行」。</p></li>
+      </ol>
+      <p>要開 WSL 的話，需要 WSL 2。不想用了，把整個資料夾刪掉就好。</p>
+    </div>
+  </section>
+
+  <section class="wrap pair last">
+    <div>
+      <h2>只有更新會連線</h2>
+      <p>VDITerm 不收集任何資料。它只會連到 GitHub，檢查和下載新版；在設定裡關掉「自動更新」，就不會自己連線。</p>
+    </div>
+    <div>
+      <h2>開放原始碼</h2>
+      <p>用 Rust 寫成，以 GPL-3.0 授權。<a href="https://github.com/linzeyan/VDITerm#快捷鍵">所有快捷鍵</a>和用法寫在 GitHub，<a href="https://github.com/linzeyan/VDITerm/issues">問題也在那裡回報</a>。</p>
+    </div>
+  </section>
+</main>
+
+<footer class="wrap">
+  <p>標題字型是<a href="https://github.com/ACh-K/Cubic-11">俐方體11號</a>，以 <a href="font/OFL.txt">SIL Open Font License</a> 授權。</p>
+</footer>
+</body>
+</html>

@@ -1,0 +1,6 @@
+[settings]
+idiomatic_version_file_enable_tools = ["rust"]
+
+[tools]
+zig = "0.15.2"
+"aqua:rust-cross/cargo-zigbuild" = "0.25.1"

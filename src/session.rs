@@ -1,0 +1,265 @@
+use std::borrow::Cow;
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection as Watch, SelectionType};
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::test::TermSize;
+use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::vte::ansi::CursorStyle;
+use winit::event_loop::EventLoopProxy;
+
+use crate::files::Listing;
+use crate::find::{Pattern, Step, find};
+use crate::history::{History, Rows};
+use crate::pty::{Inner, Pty};
+use crate::screen::View;
+use crate::selection::{Kind, Selection};
+use crate::settings::Settings;
+use crate::shell::{Report, Shell, State};
+use crate::update;
+
+/// What the window hears from other threads.
+pub enum Message {
+    /// From the terminal of a session.
+    Terminal(usize, Event),
+    Files(Listing),
+    Hosts(Vec<String>),
+    /// It is time to look for a newer version.
+    Due,
+    Update(update::State),
+}
+
+pub struct Proxy {
+    id: usize,
+    app: EventLoopProxy<Message>,
+}
+
+impl EventListener for Proxy {
+    fn send_event(&self, event: Event) {
+        let _ = self.app.send_event(Message::Terminal(self.id, event));
+    }
+}
+
+pub struct Session {
+    pub id: usize,
+    pub shell: Shell,
+    pub size: WindowSize,
+    pub view: View,
+    pub title: String,
+    pub exited: bool,
+    pub opened: Instant,
+    /// Whether it has shown anything yet.
+    pub started: bool,
+    pub report: Arc<Mutex<Report>>,
+    /// What its program says it is doing.
+    pub state: Option<State>,
+    /// What happened in it since the user last saw it.
+    pub unseen: Option<State>,
+    /// Typed for the user at the first prompt.
+    pub first: Option<String>,
+    /// Lock this before `history`.
+    pub term: Arc<FairMutex<Term<Proxy>>>,
+    pub history: Arc<Mutex<History>>,
+    pty: EventLoopSender,
+}
+
+impl Session {
+    pub fn spawn(
+        id: usize,
+        shell: Shell,
+        folder: &str,
+        size: WindowSize,
+        settings: &Settings,
+        app: EventLoopProxy<Message>,
+    ) -> io::Result<Self> {
+        let report = Arc::new(Mutex::new(Report::new(folder)));
+        let proxy = || Proxy { id, app: app.clone() };
+        let term = Arc::new(FairMutex::new(Term::new(config(settings), &grid(size), proxy())));
+        let history = Arc::new(Mutex::new(History::new(size.num_cols as usize, settings.scrollback)));
+        let pty = Inner::open(shell, folder, size)?;
+        let pty = Pty::new(pty, report.clone(), term.clone(), history.clone());
+        let events = EventLoop::new(term.clone(), proxy(), pty, true, false)?;
+        let pty = events.channel();
+        events.spawn();
+        Ok(Self {
+            id,
+            shell,
+            size,
+            view: View::default(),
+            title: shell.name.into(),
+            exited: false,
+            opened: Instant::now(),
+            started: false,
+            report,
+            state: None,
+            unseen: None,
+            first: None,
+            term,
+            history,
+            pty,
+        })
+    }
+
+    pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        let bytes = bytes.into();
+        if !bytes.is_empty() {
+            let _ = self.pty.send(Msg::Input(bytes));
+        }
+    }
+
+    pub fn folder(&self) -> String {
+        self.report.lock().unwrap().folder.clone()
+    }
+
+    pub fn busy(&self) -> bool {
+        !self.exited && self.report.lock().unwrap().busy
+    }
+
+    /// Use other settings. Fewer lines above the screen throws the oldest away.
+    pub fn apply(&self, settings: &Settings) {
+        self.term.lock().set_options(config(settings));
+        self.history.lock().unwrap().keep(settings.scrollback);
+    }
+
+    pub fn mode(&self) -> TermMode {
+        *self.term.lock().mode()
+    }
+
+    /// All of the scrollback and the screen.
+    pub fn text(&mut self) -> String {
+        self.with(|rows, _| {
+            let mut all = Selection::new(rows, Kind::Lines, rows.first() * rows.columns(), Side::Left);
+            all.extend(rows, rows.end() * rows.columns() - 1, Side::Right);
+            all.text(rows).trim_end().to_string() + "\n"
+        })
+    }
+
+    /// Do something with the rows and with what the window shows of them.
+    pub fn with<R>(&mut self, work: impl FnOnce(&Rows<Proxy>, &mut View) -> R) -> R {
+        let (term, history) = (self.term.lock(), self.history.lock().unwrap());
+        work(&Rows { term: &term, history: &history }, &mut self.view)
+    }
+
+    /// Show older rows, or newer ones if negative. Returns whether there were any.
+    pub fn scroll(&mut self, up: isize) -> bool {
+        self.with(|rows, view| {
+            let before = view.top(rows);
+            view.scroll_to(rows, before.saturating_add_signed(-up));
+            view.top(rows) != before
+        })
+    }
+
+    /// Start to select at a cell of the pane.
+    pub fn select(&mut self, kind: Kind, at: Point<usize>, side: Side) {
+        self.with(|rows, view| view.selection = Some(Selection::new(rows, kind, view.place(rows, at), side)));
+        self.watch();
+    }
+
+    pub fn extend_selection(&mut self, at: Point<usize>, side: Side) {
+        self.with(|rows, view| {
+            let at = view.place(rows, at);
+            view.selection.iter_mut().for_each(|selection| selection.extend(rows, at, side));
+        });
+        self.watch();
+    }
+
+    /// The terminal drops its own selection when a program changes that text. Give it the part that is on the screen,
+    /// to know when to drop ours.
+    fn watch(&mut self) {
+        let watch = self.with(|rows, view| {
+            let (range, columns) = (view.selection.as_ref()?.range.clone(), rows.columns());
+            let place = |at: usize| Point::new(Line((at / columns - rows.screen()) as i32), Column(at % columns));
+            let start = range.start.max(rows.screen() * columns);
+            let mut watch = (start < range.end).then(|| Watch::new(SelectionType::Simple, place(start), Side::Left))?;
+            watch.update(place(range.end - 1), Side::Right);
+            Some(watch)
+        });
+        self.term.lock().selection = watch;
+    }
+
+    pub fn selected_text(&mut self) -> Option<String> {
+        self.with(|rows, view| view.selection.as_ref().map(|selection| selection.text(rows)))
+    }
+
+    /// Select a match and show it. Returns its number and how many there are.
+    pub fn find(&mut self, pattern: Option<&Pattern>, step: Step) -> Option<(usize, usize)> {
+        let found = self.with(|rows, view| {
+            let at = view.selection.take().map(|selection| selection.range.start);
+            let found = find(rows, at, pattern?, step)?;
+            let (columns, top) = (rows.columns(), view.top(rows));
+            let mut selection = Selection::new(rows, Kind::Cells, found.range.start, Side::Left);
+            selection.extend(rows, found.range.end - 1, Side::Right);
+            view.selection = Some(selection);
+            let row = found.range.start / columns;
+            let lines = rows.end() - rows.screen();
+            view.scroll_to(rows, top.min(row).max((row + 1).saturating_sub(lines)));
+            Some((found.number, found.count))
+        });
+        self.watch();
+        found
+    }
+
+    /// Go back to where the program writes.
+    pub fn follow(&mut self) {
+        (self.view.top, self.view.selection) = (None, None);
+    }
+
+    /// Whether the program has written something since it was started.
+    pub fn has_output(&self) -> bool {
+        let term = self.term.lock();
+        term.history_size() > 0 || term.grid().cursor.point != Point::default()
+    }
+
+    /// Empty the screen and the scrollback, and ask the program to draw its prompt again at the top.
+    pub fn clear(&mut self) {
+        let mut term = self.term.lock();
+        if !term.mode().contains(TermMode::ALT_SCREEN) {
+            term.grid_mut().reset_region(..);
+            term.grid_mut().clear_history();
+            self.history.lock().unwrap().clear();
+        }
+        drop(term);
+        self.follow();
+        self.write(b"\x0c".as_slice());
+    }
+
+    pub fn resize(&mut self, size: WindowSize) {
+        let before = std::mem::replace(&mut self.size, size);
+        if (size.num_cols, size.num_lines) != (before.num_cols, before.num_lines) {
+            let (mut term, mut history) = (self.term.lock(), self.history.lock().unwrap());
+            // Only what stays in the terminal has to be wrapped again now.
+            history.take(&mut term);
+            let end = |term: &Term<Proxy>, history: &History| Rows { term, history }.end();
+            let below = self.view.top.map(|top| end(&term, &history).saturating_sub(top));
+            term.resize(grid(size));
+            if size.num_cols != before.num_cols {
+                self.view.selection = None;
+                let old = history.resize(size.num_cols as usize, self.view.top);
+                self.view.top = old.or(below.map(|below| end(&term, &history).saturating_sub(below)));
+            }
+            drop((term, history));
+            let _ = self.pty.send(Msg::Resize(size));
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.pty.send(Msg::Shutdown);
+    }
+}
+
+fn config(settings: &Settings) -> Config {
+    let default_cursor_style = CursorStyle { shape: settings.cursor, blinking: false };
+    Config { scrolling_history: settings.scrollback, default_cursor_style, ..Config::default() }
+}
+
+fn grid(size: WindowSize) -> TermSize {
+    TermSize::new(size.num_cols as usize, size.num_lines as usize)
+}

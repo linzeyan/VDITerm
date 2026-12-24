@@ -1,0 +1,50 @@
+[package]
+name = "VDITerm"
+version = "0.1.0"
+edition = "2024"
+description = "A Windows terminal for virtual desktops without a GPU"
+license = "GPL-3.0-only"
+repository = "https://github.com/linzeyan/VDITerm"
+homepage = "https://linzeyan.github.io/VDITerm/"
+publish = false
+
+[dependencies]
+alacritty_terminal = "0.26"
+arboard = { version = "3", default-features = false }
+egui = { version = "0.34", default-features = false }
+egui_software_backend = { version = "0.0.3", default-features = false, features = ["std"] }
+harfrust = "0.16"
+polling = "3"
+regex-automata = "0.4"
+softbuffer = "0.4"
+swash = { version = "0.2", default-features = false, features = ["std", "render"] }
+unicode-segmentation = "1"
+unicode-width = "0.2"
+winit = "0.30"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies]
+memmap2 = "0.9"
+windows-sys = { version = "0.61", features = [
+  "Win32_Graphics_Gdi",
+  "Win32_Networking_WinInet",
+  "Win32_Security_Cryptography",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
+  "Win32_UI_Controls_Dialogs",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Storage_Xps",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_JobObjects",
+  "Win32_System_ProcessStatus",
+  "Win32_System_StationsAndDesktops",
+  "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+[profile.release]
+strip = true

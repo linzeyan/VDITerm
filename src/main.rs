@@ -684,6 +684,7 @@ impl App {
             Some(Action::ShowSettings(open)) => self.show_settings(open),
             Some(Action::Update) => self.update(),
             Some(Action::Restart) => self.quit(event_loop, true),
+            Some(Action::Sponsor) => links::open("https://linzeyan.github.io/zh-tw/support/"),
             Some(Action::Change(settings)) => self.change(settings),
             Some(Action::Record(row)) => {
                 self.recording = row;

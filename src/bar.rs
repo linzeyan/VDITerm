@@ -101,6 +101,7 @@ pub enum Action {
     /// Look for a newer version, or install the one that was found.
     Update,
     Restart,
+    Sponsor,
     Drag,
     Minimize,
     Maximize,
@@ -793,6 +794,14 @@ fn panel(
                 changed.keys = default;
             }
         }
+
+        heading(ui, "贊助");
+        let at = row(ui, ROW);
+        if choice(ui, at, "贊助開發", None, false) {
+            action = Some(Action::Sponsor);
+        }
+        let at = row(ui, 20.0);
+        ui.painter().text(at.min, Align2::LEFT_TOP, "完全自願，不會解鎖任何功能。", regular(), MUTED);
         ui.add_space(20.0);
     };
     let inside = below.with_min_x(below.left() + 20.0);
@@ -1261,6 +1270,7 @@ mod tests {
         assert_eq!(rig.choose("自動更新", Some("")), Some(Action::Change(Settings { update: false, ..old.clone() })));
         assert_eq!(rig.choose("WSL", None), None, "already chosen");
         assert_eq!(rig.choose("關閉窗格", Some("")), Some(Action::Record(Some(4))));
+        assert_eq!(rig.choose("贊助開發", None), Some(Action::Sponsor));
         assert_eq!(rig.choose(CROSS, None), Some(Action::ShowSettings(false)));
 
         assert_eq!(rig.choose("", Some("")), None, "opens the list of fonts");

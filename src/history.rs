@@ -15,6 +15,9 @@ use unicode_width::UnicodeWidthChar;
 /// How many rows above the screen stay in the terminal, which wraps them again when its width changes.
 const RECENT: usize = 1000;
 
+/// A line with more rows than this above the recent ones is cut, because the terminal takes 24 bytes for each cell.
+const LONGEST: i32 = 5000;
+
 /// On the first cell of the oldest row in the terminal, where the history ends. Gone when a program clears the
 /// scrollback.
 const MARK: Flags = Flags::from_bits_retain(1 << 15);
@@ -34,6 +37,9 @@ static PLAIN: Cell = Cell {
 /// How much text goes in one block.
 const BLOCK: usize = 64 * 1024;
 
+/// How many characters of a long line are between two marks.
+const STEP: usize = 4096;
+
 /// Many lines one after another in memory: that is fast to search, to wrap again and to add to.
 #[derive(Default)]
 pub struct Block {
@@ -42,6 +48,8 @@ pub struct Block {
     styles: Vec<(u32, u32)>,
     palette: Vec<Cell>,
     lines: Vec<Place>,
+    /// Places in the long lines, to find a row without looking at all that is before it.
+    marks: Vec<Mark>,
     /// How many of the lines are thrown away.
     gone: usize,
 }
@@ -55,6 +63,17 @@ struct Place {
     cells: u32,
     /// Whether some characters take two cells.
     wide: bool,
+    /// Whether the rest of the line comes after it, because it was cut.
+    cut: bool,
+}
+
+/// What is before a character in its line. The number of cells depends on the width of the pane.
+#[derive(Clone, Copy, Default)]
+struct Mark {
+    line: u32,
+    text: u32,
+    characters: u32,
+    cells: u32,
 }
 
 /// Text up to where the program started a new line, however many rows that takes.
@@ -66,17 +85,19 @@ pub struct Line<'a> {
     /// Empty if all of it is plain.
     styles: &'a [(u32, u32)],
     palette: &'a [Cell],
+    marks: &'a [Mark],
     cells: usize,
     wide: bool,
+    cut: bool,
 }
 
 impl Block {
     fn push<'a>(&mut self, first: usize, rows: impl Iterator<Item = &'a [Cell]>) {
         let (text, styles) = (self.text.len(), self.styles.len());
-        let (mut cells, mut wide) = (0, false);
+        let (mut cells, mut wide, mut cut) = (0, false, false);
         for row in rows {
-            let used =
-                if wraps(row) { row.len() } else { row.iter().rposition(|c| !c.is_empty()).map_or(0, |i| i + 1) };
+            cut = wraps(row);
+            let used = if cut { row.len() } else { row.iter().rposition(|c| !c.is_empty()).map_or(0, |i| i + 1) };
             for cell in row[..used].iter().filter(|cell| !cell.flags.intersects(SPACER)) {
                 self.text.push(cell.c);
                 let width = width(cell.c);
@@ -104,16 +125,38 @@ impl Block {
         if self.styles[styles..].iter().all(|(_, style)| self.palette[*style as usize] == PLAIN) {
             self.styles.truncate(styles);
         }
-        self.lines.push(Place { first, text: text as u32, styles: styles as u32, cells, wide });
+        self.lines.push(Place { first, text: text as u32, styles: styles as u32, cells, wide, cut });
     }
 
     fn line(&self, index: usize) -> Line<'_> {
-        let Place { first, text, styles, cells, wide } = self.lines[index];
+        let Place { first, text, styles, cells, wide, cut } = self.lines[index];
         let next = self.lines.get(index + 1);
         let text = text as usize..next.map_or(self.text.len(), |next| next.text as usize);
         let styles = styles as usize..next.map_or(self.styles.len(), |next| next.styles as usize);
         let (text, styles) = (&self.text[text], &self.styles[styles]);
-        Line { first, text, styles, palette: &self.palette, cells: cells as usize, wide }
+        let marks = |line: usize| self.marks.partition_point(|mark| (mark.line as usize) < line);
+        let marks = &self.marks[marks(index)..marks(index + 1)];
+        Line { first, text, styles, palette: &self.palette, marks, cells: cells as usize, wide, cut }
+    }
+
+    /// How many rows a line takes at this width. Marks it too, so it has to come after the lines that have marks.
+    fn wrap(&mut self, index: usize, columns: usize) -> usize {
+        let line = self.line(index);
+        if line.text.len() <= STEP || line.text.len() == line.cells {
+            return line.rows(columns);
+        }
+        let mut mark = Mark { line: index as u32, ..Mark::default() };
+        let mut marks = Vec::with_capacity(line.text.len() / STEP);
+        for (at, width, c) in line.places(columns) {
+            mark.text += c.len_utf8() as u32;
+            mark.characters += 1;
+            mark.cells = (at + width) as u32;
+            if (mark.characters as usize).is_multiple_of(STEP) {
+                marks.push(mark);
+            }
+        }
+        self.marks.extend(marks);
+        (mark.cells as usize).div_ceil(columns).max(1)
     }
 
     pub fn first(&self) -> usize {
@@ -127,13 +170,13 @@ impl Block {
 
 impl<'a> Line<'a> {
     /// Where each character goes: the cell, counted from the start of the line, and how many it takes.
-    pub fn places(&self, columns: usize) -> impl Iterator<Item = (usize, usize, char)> + 'a {
-        self.places_from(0, columns)
+    pub fn places(self, columns: usize) -> impl Iterator<Item = (usize, usize, char)> + 'a {
+        self.places_from(Mark::default(), columns)
     }
 
-    fn places_from(&self, skip: usize, columns: usize) -> impl Iterator<Item = (usize, usize, char)> + 'a {
-        let mut next = skip;
-        self.text[skip..].chars().map(move |c| {
+    fn places_from(self, mark: Mark, columns: usize) -> impl Iterator<Item = (usize, usize, char)> + 'a {
+        let mut next = mark.cells as usize;
+        self.text[mark.text as usize..].chars().map(move |c| {
             let width = width(c);
             // A wide character does not fit in the last cell of a row.
             next += usize::from(width > 1 && next % columns == columns - 1);
@@ -166,11 +209,18 @@ impl<'a> Line<'a> {
     /// One of its rows, as the terminal had it.
     fn row(&self, row: usize, columns: usize) -> Vec<Cell> {
         let (start, end) = (row * columns, (row + 1) * columns);
-        // One byte for each cell: the row can be found without looking at what is before it.
-        let skip = if self.text.len() == self.cells { start.min(self.cells) } else { 0 };
+        let skip = if self.text.len() == self.cells {
+            // One byte for each cell.
+            let start = start.min(self.cells) as u32;
+            Mark { line: 0, text: start, characters: start, cells: start }
+        } else {
+            let before = self.marks.partition_point(|mark| mark.cells as usize <= start);
+            before.checked_sub(1).map_or(Mark::default(), |last| self.marks[last])
+        };
         let mut cells = vec![PLAIN.clone(); columns];
         let (mut filled, mut more) = (start, false);
-        for ((at, width, c), style) in self.places_from(skip, columns).zip(self.styles_from(skip)) {
+        let styles = self.styles_from(skip.characters as usize);
+        for ((at, width, c), style) in self.places_from(skip, columns).zip(styles) {
             if at >= end {
                 more = true;
                 break;
@@ -189,6 +239,10 @@ impl<'a> Line<'a> {
             let last = &mut cells[columns - 1].flags;
             *last |= Flags::WRAPLINE;
             last.set(Flags::LEADING_WIDE_CHAR_SPACER, filled < end);
+        } else if self.cut {
+            // What stays empty is not part of the text.
+            cells[filled - start..].iter_mut().for_each(|cell| cell.flags |= Flags::LEADING_WIDE_CHAR_SPACER);
+            cells[columns - 1].flags |= Flags::WRAPLINE;
         }
         cells
     }
@@ -249,9 +303,14 @@ impl History {
             self.clear();
         }
         // A line that continues on the screen stays whole, so that it can be wrapped again.
-        let mut rest = TermLine(-(RECENT as i32)).max(top);
+        let recent = TermLine(-(RECENT as i32)).max(top);
+        let mut rest = recent;
         while rest > top && wraps(&grid[rest - 1i32][..]) {
             rest -= 1i32;
+            if recent - rest == LONGEST {
+                rest = recent;
+                break;
+            }
         }
         if rest == top {
             return;
@@ -259,19 +318,20 @@ impl History {
         let mut start = top;
         while start < rest {
             let mut end = start + 1i32;
-            while wraps(&grid[end - 1i32][..]) {
+            while end < rest && wraps(&grid[end - 1i32][..]) {
                 end += 1i32;
             }
             if self.blocks.back().is_none_or(|block| block.text.len() > BLOCK || block.lines.len() == 1000) {
                 if let Some(full) = self.blocks.back_mut() {
                     full.text.shrink_to_fit();
                     full.styles.shrink_to_fit();
+                    full.palette.shrink_to_fit();
                 }
                 self.blocks.push_back(Block::default());
             }
             let block = self.blocks.back_mut().expect("there is a block");
             block.push(self.end, (start.0..end.0).map(|row| &grid[TermLine(row)][..]));
-            self.end += block.line(block.lines.len() - 1).rows(self.columns);
+            self.end += block.wrap(block.lines.len() - 1, self.columns);
             start = end;
         }
         grid.update_history(-rest.0 as usize);
@@ -289,9 +349,10 @@ impl History {
         self.columns = columns;
         let mut end = self.first();
         for block in &mut self.blocks {
+            block.marks.clear();
             for line in block.gone..block.lines.len() {
                 block.lines[line].first = end;
-                end += block.line(line).rows(columns);
+                end += block.wrap(line, columns);
             }
         }
         self.end = end;
@@ -402,7 +463,9 @@ impl<'a, T> Rows<'a, T> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::selection::{Kind, Selection};
     use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::index::Side;
     use alacritty_terminal::term::Config;
     use alacritty_terminal::term::test::TermSize;
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
@@ -548,6 +611,40 @@ pub mod tests {
         rig.resize(20, None);
         rig.run("\x1b[?1049l");
         assert!(rig.all() == before);
+    }
+
+    #[test]
+    fn a_line_without_an_end_leaves_the_terminal_and_keeps_its_text() {
+        for piece in ["0123456789abcdef", "{\"name\":\"中文 ok\"},"] {
+            let (mut rig, text) = (Rig::new(10, 5, 100_000), piece.repeat(120_000 / piece.len()));
+            for piece in text.as_bytes().chunks(4096) {
+                rig.parser.advance(&mut rig.term, piece);
+                rig.history.take(&mut rig.term);
+                assert!(rig.term.history_size() <= RECENT + LONGEST as usize + 410, "{}", rig.term.history_size());
+            }
+            for columns in [10, 7, 33] {
+                rig.resize(columns, None);
+                let rows = rig.rows();
+                let mut all = Selection::new(&rows, Kind::Cells, rows.first() * columns, Side::Left);
+                all.extend(&rows, rows.end() * columns - 1, Side::Right);
+                assert!(all.text(&rows).trim_end() == text, "{columns} columns");
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_in_the_middle_of_a_long_line_is_found() {
+        let (mut kept, mut moved) = (Rig::new(10, 5, 100_000), Rig::new(10, 5, 100_000));
+        // Not a multiple of anything, with a wide character that does not fit at the end of some rows.
+        let text = "一a二\x1b[31mbc é\x1b[0m三d".repeat(3001) + &"\r\nnext".repeat(2000);
+        kept.feed(&text);
+        moved.run(&text);
+        assert!(moved.history.blocks[0].marks.len() > 3);
+        for columns in [10, 7, 33] {
+            kept.resize(columns, None);
+            moved.resize(columns, None);
+            same(&kept, &moved);
+        }
     }
 
     #[test]

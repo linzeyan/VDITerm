@@ -31,16 +31,21 @@ pub fn pattern(text: &str) -> Option<Pattern> {
 }
 
 /// The matches in a line of text, by the places that `Rows` uses.
-fn in_line(line: Line, pattern: &Pattern, columns: usize) -> Vec<Range<usize>> {
-    let place = |found: regex_automata::Match| {
-        let before = |end| line.text[..end].chars().count();
-        let (first, last) = (before(found.start()), before(found.end()) - 1);
-        let mut places = line.places(columns).skip(first).map(|(at, width, _)| (line.first * columns + at, width));
-        let (start, width) = places.next().expect("the match is in the line");
-        let (last, width) = if last > first { places.nth(last - first - 1).unwrap() } else { (start, width) };
-        start..last + width
+fn in_line<'a>(line: Line<'a>, pattern: &'a Pattern, columns: usize) -> impl Iterator<Item = Range<usize>> + 'a {
+    // Matches come in order, so one walk through the line finds the places of all.
+    let (mut places, mut read, mut last) = (line.places(columns), 0, (0, 0));
+    let mut place_before = move |end: usize| {
+        while read < end {
+            let (at, width, c) = places.next().expect("the match is in the line");
+            (read, last) = (read + c.len_utf8(), (line.first * columns + at, width));
+        }
+        last
     };
-    pattern.find_iter(line.text).map(place).collect()
+    pattern.find_iter(line.text).map(move |found| {
+        let (start, _) = place_before(found.start() + 1);
+        let (last, width) = place_before(found.end());
+        start..last + width
+    })
 }
 
 /// The lines that can have a match.
@@ -58,6 +63,7 @@ pub fn within<T>(rows: &Rows<T>, shown: Range<usize>, pattern: &Pattern) -> Vec<
     blocks.truncate(first);
     let found = blocks.into_iter().rev().flat_map(|block| lines(block, pattern));
     let found = found.take_while(|line| line.first < shown.end).flat_map(|line| in_line(line, pattern, columns));
+    let found = found.take_while(|found| found.start < shown.end * columns);
     found.filter(|found| found.end > shown.start * columns).collect()
 }
 
@@ -181,6 +187,21 @@ mod tests {
         assert_eq!(look(&rig, None, "29", Step::Stay), None, "on two lines");
         let rig = screen("29\r\n2\r\n9");
         assert_eq!(find(&rig.rows(), None, &pattern("29").unwrap(), Step::Stay).unwrap().count, 1);
+    }
+
+    /// Two minutes for each letter typed into the search, after `curl` printed 1 MB of JSON on one line.
+    #[test]
+    fn regression_fb20261226a_searching_one_long_line_does_not_stop_the_window() {
+        let mut rig = Rig::new(200, 5, 100_000);
+        let item = r#"{"price":1,"名稱":"price"},"#;
+        rig.run(&(item.repeat(30_000) + &"\r\n".repeat(2000)));
+        let (rows, price, start) = (rig.rows(), pattern("price").unwrap(), std::time::Instant::now());
+        let found = find(&rows, None, &price, Step::Stay).unwrap();
+        assert_eq!((found.number, found.count), (60_000, 60_000));
+        let last = found.range.clone().map(|at| rows.cells(at / 200)[at % 200].c).collect::<String>();
+        assert_eq!(last, "price");
+        assert_eq!(within(&rows, 0..1, &price).len(), 15);
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 
     #[test]

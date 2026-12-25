@@ -23,6 +23,8 @@ mod session;
 mod settings;
 mod shell;
 mod shortcuts;
+#[cfg(all(test, target_os = "linux"))]
+mod stress;
 mod update;
 
 use std::num::NonZeroU32;
@@ -1383,70 +1385,9 @@ impl App {
             self.focus_changed();
         }
     }
-}
 
-impl ApplicationHandler<Message> for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gui.is_some() {
-            return;
-        }
-        let attributes = Window::default_attributes()
-            .with_title("VDITerm")
-            .with_inner_size(LogicalSize::new(1200.0, 720.0))
-            .with_min_inner_size(LogicalSize::new(480.0, 240.0))
-            .with_decorations(false)
-            .with_maximized(true);
-        #[cfg(windows)]
-        let attributes =
-            winit::platform::windows::WindowAttributesExtWindows::with_undecorated_shadow(attributes, true);
-        let window = match event_loop.create_window(attributes) {
-            Ok(window) => Rc::new(window),
-            Err(e) => fatal(&format!("無法開啟視窗：{e}")),
-        };
-        window.set_ime_allowed(true);
-        let surface = softbuffer::Context::new(window.clone())
-            .and_then(|context| softbuffer::Surface::new(&context, window.clone()));
-        let surface = match surface {
-            Ok(surface) => surface,
-            Err(e) => fatal(&format!("無法建立視窗畫面：{e}")),
-        };
-        let screen = Screen::new(window.scale_factor(), &self.settings).unwrap_or_else(|e| fatal(&e));
-        // Always the same font, because the one the user chooses may not have Chinese for the titles.
-        let family = fonts::default_family();
-        let font = if screen.family == family { None } else { fonts::open(&family, false) };
-        let bar = Bar::new(font.unwrap_or_else(|| screen.font()), window.scale_factor());
-        self.gui = Some(Gui { window, surface, screen, bar, has_icon: false });
-        self.resize();
-        self.start_files();
-        self.start_updates();
-        if !self.restore() {
-            self.open(self.settings.shell, "");
-        }
-        if self.tabs.is_empty() {
-            event_loop.exit();
-        }
-    }
-
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, message: Message) {
-        let (id, event) = match message {
-            Message::Terminal(id, event) => (id, event),
-            Message::Files(listing) => {
-                if let Some(files) = &mut self.files {
-                    files.answer(listing);
-                }
-                return self.repaint_bar();
-            }
-            Message::Hosts(names) => {
-                self.hosts = Some(names);
-                return self.repaint_bar();
-            }
-            Message::Due if self.settings.update => return self.update(),
-            Message::Due => return,
-            Message::Update(state) => {
-                self.update = state;
-                return self.repaint_bar();
-            }
-        };
+    /// Do what the terminal of a session says.
+    fn hear(&mut self, event_loop: &ActiveEventLoop, id: usize, event: Event) {
         let visible = self.tabs.get(self.active).is_some_and(|tab| tab.tree.ids().contains(&id));
         let theme = self.settings.theme;
         let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) else { return };
@@ -1507,6 +1448,75 @@ impl ApplicationHandler<Message> for App {
                 self.repaint_bar();
             }
             _ => {}
+        }
+    }
+}
+
+impl ApplicationHandler<Message> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gui.is_some() {
+            return;
+        }
+        let attributes = Window::default_attributes()
+            .with_title("VDITerm")
+            .with_inner_size(LogicalSize::new(1200.0, 720.0))
+            .with_min_inner_size(LogicalSize::new(480.0, 240.0))
+            .with_decorations(false)
+            .with_maximized(true);
+        #[cfg(windows)]
+        let attributes =
+            winit::platform::windows::WindowAttributesExtWindows::with_undecorated_shadow(attributes, true);
+        let window = match event_loop.create_window(attributes) {
+            Ok(window) => Rc::new(window),
+            Err(e) => fatal(&format!("無法開啟視窗：{e}")),
+        };
+        window.set_ime_allowed(true);
+        let surface = softbuffer::Context::new(window.clone())
+            .and_then(|context| softbuffer::Surface::new(&context, window.clone()));
+        let surface = match surface {
+            Ok(surface) => surface,
+            Err(e) => fatal(&format!("無法建立視窗畫面：{e}")),
+        };
+        let screen = Screen::new(window.scale_factor(), &self.settings).unwrap_or_else(|e| fatal(&e));
+        // Always the same font, because the one the user chooses may not have Chinese for the titles.
+        let family = fonts::default_family();
+        let font = if screen.family == family { None } else { fonts::open(&family, false) };
+        let bar = Bar::new(font.unwrap_or_else(|| screen.font()), window.scale_factor());
+        self.gui = Some(Gui { window, surface, screen, bar, has_icon: false });
+        self.resize();
+        self.start_files();
+        self.start_updates();
+        if !self.restore() {
+            self.open(self.settings.shell, "");
+        }
+        if self.tabs.is_empty() {
+            event_loop.exit();
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, message: Message) {
+        match message {
+            Message::Terminal(id) => {
+                for event in self.session(id).map(Session::said).unwrap_or_default() {
+                    self.hear(event_loop, id, event);
+                }
+            }
+            Message::Files(listing) => {
+                if let Some(files) = &mut self.files {
+                    files.answer(listing);
+                }
+                self.repaint_bar();
+            }
+            Message::Hosts(names) => {
+                self.hosts = Some(names);
+                self.repaint_bar();
+            }
+            Message::Due if self.settings.update => self.update(),
+            Message::Due => {}
+            Message::Update(state) => {
+                self.update = state;
+                self.repaint_bar();
+            }
         }
     }
 

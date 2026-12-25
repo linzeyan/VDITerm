@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::io;
+use std::mem::discriminant;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -26,8 +27,8 @@ use crate::update;
 
 /// What the window hears from other threads.
 pub enum Message {
-    /// From the terminal of a session.
-    Terminal(usize, Event),
+    /// The terminal of a session said something.
+    Terminal(usize),
     Files(Listing),
     Hosts(Vec<String>),
     /// It is time to look for a newer version.
@@ -38,12 +39,31 @@ pub enum Message {
 pub struct Proxy {
     id: usize,
     app: EventLoopProxy<Message>,
+    said: Arc<Mutex<Vec<Event>>>,
 }
 
 impl EventListener for Proxy {
     fn send_event(&self, event: Event) {
-        let _ = self.app.send_event(Message::Terminal(self.id, event));
+        if add(&mut self.said.lock().unwrap(), event) {
+            let _ = self.app.send_event(Message::Terminal(self.id));
+        }
     }
+}
+
+/// Add to what the window has not heard yet. Returns whether it has to be told.
+fn add(said: &mut Vec<Event>, event: Event) -> bool {
+    let told = !said.is_empty();
+    let same = |other: &Event| discriminant(other) == discriminant(&event);
+    match event {
+        Event::MouseCursorDirty | Event::CursorBlinkingChange => return false,
+        Event::Wakeup | Event::Bell if said.iter().any(same) => {}
+        Event::Title(_) => {
+            said.retain(|event| !matches!(event, Event::Title(_)));
+            said.push(event);
+        }
+        _ => said.push(event),
+    }
+    !told
 }
 
 pub struct Session {
@@ -66,6 +86,7 @@ pub struct Session {
     /// Lock this before `history`.
     pub term: Arc<FairMutex<Term<Proxy>>>,
     pub history: Arc<Mutex<History>>,
+    said: Arc<Mutex<Vec<Event>>>,
     pty: EventLoopSender,
 }
 
@@ -79,7 +100,8 @@ impl Session {
         app: EventLoopProxy<Message>,
     ) -> io::Result<Self> {
         let report = Arc::new(Mutex::new(Report::new(folder)));
-        let proxy = || Proxy { id, app: app.clone() };
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let proxy = || Proxy { id, app: app.clone(), said: said.clone() };
         let term = Arc::new(FairMutex::new(Term::new(config(settings), &grid(size), proxy())));
         let history = Arc::new(Mutex::new(History::new(size.num_cols as usize, settings.scrollback)));
         let pty = Inner::open(shell, folder, size)?;
@@ -88,6 +110,7 @@ impl Session {
         let pty = events.channel();
         events.spawn();
         Ok(Self {
+            said,
             id,
             shell,
             size,
@@ -104,6 +127,11 @@ impl Session {
             history,
             pty,
         })
+    }
+
+    /// What its terminal said since the last time.
+    pub fn said(&self) -> Vec<Event> {
+        std::mem::take(&mut self.said.lock().unwrap())
     }
 
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
@@ -262,4 +290,30 @@ fn config(settings: &Settings) -> Config {
 
 fn grid(size: WindowSize) -> TermSize {
     TermSize::new(size.num_cols as usize, size.num_lines as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Printing a binary file rings the bell for every 256th byte. Windows drops the messages after the first 10,000
+    /// that wait, and then the window showed everything too late, until it was closed.
+    #[test]
+    fn regression_fb20261226b_a_flood_of_bells_and_titles_is_one_message() {
+        let mut said = Vec::new();
+        let mut messages = 0;
+        for i in 0..20_000 {
+            for event in [Event::Bell, Event::Wakeup, Event::MouseCursorDirty, Event::Title(i.to_string())] {
+                messages += usize::from(add(&mut said, event));
+            }
+        }
+        messages += usize::from(add(&mut said, Event::PtyWrite("a".into())));
+        messages += usize::from(add(&mut said, Event::PtyWrite("b".into())));
+        assert_eq!(
+            (messages, format!("{said:?}")),
+            (1, "[Bell, Wakeup, Title(19999), PtyWrite(a), PtyWrite(b)]".into())
+        );
+        said.clear();
+        assert!(add(&mut said, Event::Wakeup), "the window has heard the others");
+    }
 }

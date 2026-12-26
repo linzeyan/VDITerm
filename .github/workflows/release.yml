@@ -20,6 +20,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Something to release since the previous tag
+        run: |
+          skip=(--exclude '*-*')
+          if [[ $GITHUB_REF_NAME == *-* ]]; then skip=(); fi
+          prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*.*' "${skip[@]}" HEAD^ 2>/dev/null) || exit 0
+          diff=$(git diff --no-renames "$prev" HEAD -- . ':(exclude,glob)*.md' ':(exclude,glob)**/README*.md' \
+            ':(exclude,glob)LICENSE*' ':!docs' ':!site')
+          if ! awk '/^(\+\+\+|---) / { next }
+              /^Binary files / { found = 1 }
+              /^[+-]/ && tolower($0) !~ /^[+-][ \t]*(value )?[<"]?[a-z_]*version[a-z_]*[">]*[ \t,:=]*["v]*[0-9]|^[+-][ \t]*<string>[0-9.]+<\/string>/ { found = 1 }
+              END { exit !found }' <<<"$diff"; then
+            echo "::error::only documents, the website or the version number changed since $prev: nothing to release"
+            exit 1
+          fi
       - run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then

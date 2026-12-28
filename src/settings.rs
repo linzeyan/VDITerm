@@ -48,6 +48,8 @@ pub struct Settings {
     /// Empty until the user chooses one.
     pub font: String,
     pub scrollback: usize,
+    /// Whether to ask before closing something with a program that is running.
+    pub ask: bool,
     /// Whether newer versions are installed without asking.
     pub update: bool,
     /// The keys for each of `SHORTCUTS`.
@@ -69,6 +71,7 @@ impl Default for Settings {
             theme: &THEMES[0],
             font: String::new(),
             scrollback: 100_000,
+            ask: true,
             update: true,
             keys,
         }
@@ -100,12 +103,13 @@ impl Settings {
 
     fn text(&self) -> String {
         let Self { cell, line_height, letter_spacing, padding, cursor, files, files_width, .. } = self;
-        let Self { shell, theme, font, scrollback, update, .. } = self;
+        let Self { shell, theme, font, scrollback, ask, update, .. } = self;
         let (shell, theme) = (shell.name, theme.name);
         let cursor = CURSORS.iter().find(|(_, shape)| shape == cursor).map_or("", |(name, _)| name);
         let mut text = format!("cell={cell}\nline_height={line_height}\nletter_spacing={letter_spacing}\n");
         text += &format!("padding={padding}\ncursor={cursor}\nfiles={files}\nfiles_width={files_width}\n");
-        text += &format!("shell={shell}\ncolors={theme}\nfont={font}\nscrollback={scrollback}\nupdate={update}\n");
+        text += &format!("shell={shell}\ncolors={theme}\nfont={font}\nscrollback={scrollback}\n");
+        text += &format!("ask={ask}\nupdate={update}\n");
         for ((_, name, default), keys) in SHORTCUTS.iter().zip(&self.keys) {
             let keys = keys.map_or(String::new(), |keys| keys.to_string());
             if keys != *default {
@@ -131,6 +135,7 @@ impl Settings {
                     settings.cursor = cursor.map_or(settings.cursor, |(_, shape)| *shape);
                 }
                 "files" => settings.files = value == "true",
+                "ask" => settings.ask = value != "false",
                 "update" => settings.update = value != "false",
                 "files_width" => settings.files_width = within(FILES, settings.files_width),
                 "letter_spacing" => settings.letter_spacing = within(LETTER_SPACING, settings.letter_spacing),
@@ -213,7 +218,7 @@ mod tests {
                 Settings { cell: 12, shell: SHELLS[1], theme, font, scrollback: 30_000, ..Settings::default() };
             (settings.line_height, settings.letter_spacing, settings.padding) = (130, 2, 4);
             (settings.cursor, settings.files, settings.files_width) = (CursorShape::Beam, true, 300);
-            settings.update = false;
+            (settings.ask, settings.update) = (false, false);
             settings.bind(row("搜尋"), Chord::parse("Ctrl+="));
             settings.bind(row("分頁 9"), None);
             // Two shortcuts that swapped keys.
@@ -238,7 +243,7 @@ mod tests {
 
     #[test]
     fn a_damaged_file_cannot_make_the_window_unusable() {
-        let damaged = "cell=0\nline_height=0\nletter_spacing=-1\npadding=x\ncursor=x\nfiles=x\nfiles_width=1\nshell=\ncolors=Pink\nscrollback=99999001\nupdate=x\nnonsense\n搜尋=x\nNo such shortcut=Ctrl+T\n";
+        let damaged = "cell=0\nline_height=0\nletter_spacing=-1\npadding=x\ncursor=x\nfiles=x\nfiles_width=1\nshell=\ncolors=Pink\nscrollback=99999001\nask=x\nupdate=x\nnonsense\n搜尋=x\nNo such shortcut=Ctrl+T\n";
         assert_eq!(Settings::parse(damaged), Settings::default());
         assert_eq!(Settings::parse("cell=100000\r\nshell=PowerShell\r\n").cell, 9);
         assert_eq!(Settings::parse("cell=100000\r\nshell=PowerShell\r\n").shell, SHELLS[1]);

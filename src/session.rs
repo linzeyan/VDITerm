@@ -149,6 +149,11 @@ impl Session {
         !self.exited && self.report.lock().unwrap().busy
     }
 
+    /// Whether it could be used.
+    pub fn prompted(&self) -> bool {
+        self.report.lock().unwrap().prompted
+    }
+
     /// Use other settings. Fewer lines above the screen throws the oldest away.
     pub fn apply(&self, settings: &Settings) {
         self.term.lock().set_options(config(settings));

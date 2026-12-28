@@ -1310,7 +1310,7 @@ impl App {
         };
         let text = format!("有 {running} 個程式還在執行，{yes}後會中斷。\n{later}");
         let question = Question { title: format!("要{what}嗎？"), text, yes };
-        if running == 0 {
+        if running == 0 || !self.settings.ask {
             return self.act(event_loop, then);
         }
         self.ask(question, then);
@@ -1438,7 +1438,7 @@ impl App {
                 session.write(reply(rgb).into_bytes());
             }
             Event::TextAreaSizeRequest(reply) => session.write(reply(session.size).into_bytes()),
-            Event::ChildExit(status) if status.success() => self.close_all(event_loop, &[id]),
+            Event::ChildExit(status) if status.success() || session.prompted() => self.close_all(event_loop, &[id]),
             Event::ChildExit(status) => {
                 (session.exited, session.started) = (true, true);
                 let code = status.code().map_or(status.to_string(), |code| code.to_string());

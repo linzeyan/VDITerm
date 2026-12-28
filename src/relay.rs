@@ -1,5 +1,6 @@
 //! Runs in WSL: gives the shell a terminal, and passes on what goes in and out. `build.rs` compiles it.
 
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -76,7 +77,7 @@ fn output<'a>(mut terminal: &File, buffer: &'a mut [u8]) -> &'a [u8] {
     &buffer[..size]
 }
 
-fn serve(size: Size) -> io::Result<i32> {
+fn serve(size: Size, end: &str) -> io::Result<i32> {
     let (mut terminal, shells) = terminal(&size)?;
     let program = env::var("SHELL").unwrap_or("/bin/sh".into());
     let mut command = Command::new(&program);
@@ -90,11 +91,10 @@ fn serve(size: Size) -> io::Result<i32> {
     works(ended)?;
 
     let (mut stdin, mut stdout) = (unsafe { File::from_raw_fd(0) }, unsafe { File::from_raw_fd(1) });
-    let (mut buffer, mut frames, mut typed) = (vec![0; MOST], Vec::new(), Vec::new());
+    let (mut buffer, mut frames, mut typed) = (vec![0; MOST], Vec::new(), VecDeque::new());
     loop {
-        let more = if typed.len() < MOST { POLLIN } else { 0 };
         let room = if typed.is_empty() { 0 } else { POLLOUT };
-        let mut list = [(ended, POLLIN), (0, more), (terminal.as_raw_fd(), POLLIN | room)]
+        let mut list = [(ended, POLLIN), (0, POLLIN), (terminal.as_raw_fd(), POLLIN | room)]
             .map(|(fd, wanted)| Watched { fd, wanted, happened: 0 });
         if let Err(e) = works(unsafe { poll(list.as_mut_ptr(), list.len(), -1) }) {
             if e.kind() == ErrorKind::Interrupted {
@@ -104,7 +104,7 @@ fn serve(size: Size) -> io::Result<i32> {
         }
         let [ended, input, screen] = list.map(|watched| watched.happened);
         if screen & POLLOUT != 0 {
-            match terminal.write(&typed) {
+            match terminal.write(typed.as_slices().0) {
                 Ok(written) => drop(typed.drain(..written)),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                 Err(e) => return Err(e),
@@ -118,7 +118,9 @@ fn serve(size: Size) -> io::Result<i32> {
                 stdout.write_all(rest)?;
             }
             let status = shell.wait()?;
-            return Ok(status.code().or(status.signal().map(|signal| 128 + signal)).unwrap_or(1));
+            let code = status.code().or(status.signal().map(|signal| 128 + signal)).unwrap_or(1);
+            write!(stdout, "\x1b]{end};{code:03}\x07")?;
+            return Ok(code);
         }
         if input != 0 {
             let got = stdin.read(&mut buffer)?;
@@ -136,7 +138,7 @@ fn serve(size: Size) -> io::Result<i32> {
                     let size = Size { rows, columns, pixels: [0; 2] };
                     works(unsafe { ioctl(terminal.as_raw_fd(), TIOCSWINSZ, &size) })?;
                 }
-                typed.extend_from_slice(text);
+                typed.extend(text);
                 used += 8 + length;
             }
             frames.drain(..used);
@@ -149,7 +151,7 @@ fn main() {
     let _ = fs::remove_file(args.next().unwrap_or_default());
     let mut number = || args.next().and_then(|number| number.parse().ok()).unwrap_or(24);
     let size = Size { rows: number(), columns: number(), pixels: [0; 2] };
-    exit(serve(size).unwrap_or_else(|e| {
+    exit(serve(size, &args.next().unwrap_or_default()).unwrap_or_else(|e| {
         eprintln!("VDITerm: {e}");
         1
     }))

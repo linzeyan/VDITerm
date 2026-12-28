@@ -15,7 +15,7 @@ fn frame(length: usize, size: [u16; 2], text: &str) -> Vec<u8> {
 #[test]
 fn a_shell_gets_a_terminal_of_the_right_size() {
     let mut child = Command::new("bash")
-        .args(["-c", include_str!("../src/start.sh"), "bash", &RELAY.len().to_string(), "24", "80"])
+        .args(["-c", include_str!("../src/start.sh"), "bash", &RELAY.len().to_string(), "24", "80", "mark"])
         .env("SHELL", "/bin/sh")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -38,5 +38,6 @@ fn a_shell_gets_a_terminal_of_the_right_size() {
     until("-sh xterm-256color");
     input.write_all(&[frame(0, [30, 132], ""), line("stty size; ls /proc/self/fd; exit 7\r")].concat()).unwrap();
     until("30 132");
+    until("\x1b]mark;007\x07");
     assert_eq!(child.wait().unwrap().code(), Some(7));
 }

@@ -195,7 +195,10 @@ impl<T> EventedPty for Pty<T> {
         let event = match &mut self.inner {
             Inner::Console(pty) => pty.next_child_event(),
             #[cfg(windows)]
-            Inner::Direct(pty) => Some(pty.exited()),
+            Inner::Direct(pty) => {
+                self.report.lock().unwrap().prompted &= pty.shell_ended();
+                Some(pty.exited())
+            }
         };
         self.ended |= matches!(event, Some(ChildEvent::Exited(_)));
         event
@@ -227,12 +230,18 @@ mod tests {
 
     /// Sends the answers of the terminal back, as the window does.
     #[derive(Clone, Default)]
-    struct Answers(Arc<std::sync::OnceLock<EventLoopSender>>);
+    struct Answers(Arc<std::sync::OnceLock<EventLoopSender>>, Arc<Mutex<Option<i32>>>);
 
     impl EventListener for Answers {
         fn send_event(&self, event: Said) {
-            if let (Said::PtyWrite(text), Some(pty)) = (event, self.0.get()) {
-                let _ = pty.send(Msg::Input(text.into_bytes().into()));
+            match event {
+                Said::PtyWrite(text) => {
+                    if let Some(pty) = self.0.get() {
+                        let _ = pty.send(Msg::Input(text.into_bytes().into()));
+                    }
+                }
+                Said::ChildExit(status) => *self.1.lock().unwrap() = status.code(),
+                _ => {}
             }
         }
     }
@@ -243,6 +252,8 @@ mod tests {
         history: Arc<Mutex<History>>,
         pty: EventLoopSender,
         thread: std::thread::JoinHandle<()>,
+        /// How the shell ended.
+        code: Arc<Mutex<Option<i32>>>,
     }
 
     const SIZE: WindowSize = WindowSize { num_lines: 24, num_cols: 80, cell_width: 9, cell_height: 18 };
@@ -260,7 +271,7 @@ mod tests {
             let _ = answers.0.set(pty.clone());
             let events = events.spawn();
             let thread = std::thread::spawn(move || drop(events.join()));
-            Self { term, report, history, pty, thread }
+            Self { term, report, history, pty, thread, code: answers.1 }
         }
 
         fn text(&self) -> String {
@@ -401,6 +412,36 @@ mod tests {
         }
 
         #[test]
+        fn regression_fb20261228a_the_end_of_the_shell_does_not_wait_for_wsl() {
+            #[link(name = "ntdll")]
+            unsafe extern "system" {
+                fn NtSuspendProcess(process: std::os::windows::io::RawHandle) -> i32;
+                fn NtResumeProcess(process: std::os::windows::io::RawHandle) -> i32;
+            }
+            let Inner::Direct(pty) = Inner::open(SHELLS[0], "/tmp", SIZE).unwrap() else { unreachable!() };
+            let wsl = pty.handle();
+            let rig = Rig::new(Inner::Direct(pty));
+            rig.wait_for("/tmp", false);
+            assert_eq!(unsafe { NtSuspendProcess(wsl) }, 0);
+            rig.line("exit 3");
+            rig.wait("end", |rig| rig.thread.is_finished());
+            assert_eq!(*rig.code.lock().unwrap(), Some(3));
+            assert_eq!(unsafe { NtResumeProcess(wsl) }, 0);
+        }
+
+        #[test]
+        fn wsl_that_stops_is_not_a_shell_that_ends() {
+            for (last, usable) in [("exit 3", true), ("kill -9 $PPID", false)] {
+                let rig = direct("/tmp");
+                rig.wait_for("/tmp", false);
+                rig.line(last);
+                rig.wait("end", |rig| rig.thread.is_finished());
+                assert_eq!(rig.report.lock().unwrap().prompted, usable, "{last}");
+                assert_ne!(*rig.code.lock().unwrap(), Some(0), "{last}");
+            }
+        }
+
+        #[test]
         fn closing_ends_the_programs() {
             let rig = direct("/tmp");
             rig.wait_for("/tmp", false);
@@ -414,6 +455,34 @@ mod tests {
             let start = Instant::now();
             while !outside("pgrep -f 'sleep 654[3]'").is_empty() {
                 assert!(start.elapsed() < Duration::from_secs(5), "still there");
+            }
+        }
+
+        #[test]
+        fn regression_fb20261228b_closing_leaves_nothing_in_wsl() {
+            let programs = ["", "sleep 5432", "cat", "yes"].repeat(4);
+            let rigs: Vec<_> = programs.iter().map(|_| direct("/tmp")).collect();
+            let inits = rigs.iter().zip(&programs).map(|(rig, program)| {
+                rig.wait_for("/tmp", false);
+                rig.line("clear; echo =$(ps -o ppid= -p $PPID)=");
+                rig.wait("the program of WSL", |rig| rig.text().matches('=').count() == 2);
+                let init = rig.text().split('=').nth(1).unwrap().trim().to_string();
+                if !program.is_empty() {
+                    rig.line(program);
+                    rig.wait_for("/tmp", true);
+                }
+                init
+            });
+            let inits = inits.collect::<Vec<_>>().join(",");
+            std::thread::sleep(Duration::from_millis(300));
+            drop(rigs);
+            let start = Instant::now();
+            loop {
+                let left = outside(&format!("ps -o pid=,stat=,args= -p {inits} --ppid {inits}"));
+                if left.is_empty() {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(4), "of {inits} are left:\n{left}");
             }
         }
 

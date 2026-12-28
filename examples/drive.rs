@@ -5,7 +5,7 @@
 //! The command "features" takes screenshots of everything else instead of measuring.
 //! The commands "stress-held", "stress-repeated" and "stress-full" do each thing many times, and print what it costs and
 //! what it leaves behind. "soak-60" does a bit of everything again and again for 60 minutes.
-//! The commands "copying", "two-windows", "panes", "files", "saving" and "updating" check what they do, and fail if it
+//! The commands "copying", "two-windows", "panes", "closing", "files", "saving" and "updating" check what they do, and fail if it
 //! is wrong. "copying" replaces what the user has in the clipboard. "updating" needs a VDITerm.exe that was built to look
 //! for releases at `RELEASES`. All of these can run at the same time, each with a VDITerm.exe in a folder of its own.
 //!
@@ -881,6 +881,69 @@ mod windows {
         checks.finish();
     }
 
+    fn closing(program: &str, shots: &str) {
+        let checks = Checks::default();
+        let (mut child, _, hwnd, _) = start(program);
+        let wait = |ms| sleep(Duration::from_millis(ms));
+        let mut area: RECT = unsafe { zeroed() };
+        unsafe { GetClientRect(hwnd, &mut area) };
+        let ctrl_shift = [VK_CONTROL, VK_SHIFT];
+        let tabs = || saved_tabs(program).lines().filter(|line| line.starts_with("tab\t")).count();
+        let note = format!("ps -o ppid= -p $PPID >>{}/inits", in_wsl(shots));
+        let open = |key| {
+            chord(hwnd, &ctrl_shift, key);
+            prompts(program, 2);
+            if key == '1' {
+                line(hwnd, &note);
+            }
+        };
+        focus(hwnd);
+        line(hwnd, &note);
+
+        open('1');
+        line(hwnd, "false");
+        line(hwnd, "exit");
+        checks.soon("the tab closes with its shell, whatever the last command returned", || tabs() == 1);
+        open('2');
+        line(hwnd, "exit 3");
+        checks.soon("PowerShell too", || tabs() == 1);
+
+        open('1');
+        line(hwnd, "sleep 100");
+        wait(500);
+        chord(hwnd, &ctrl_shift, 'w');
+        wait(500);
+        screenshot(hwnd, &format!("{shots}/question.ppm"));
+        key(hwnd, '\x1b');
+        wait(500);
+        checks.check("it asks while a program is running", tabs() == 2);
+        chord(hwnd, &[VK_CONTROL], ',');
+        wait(400);
+        click(hwnd, area.right as isize - 98, 792);
+        wait(400);
+        screenshot(hwnd, &format!("{shots}/setting.ppm"));
+        let settings = std::fs::read_to_string(Path::new(program).with_file_name("settings.txt")).unwrap_or_default();
+        checks.check("that can be turned off", settings.contains("\nask=false\n"));
+        key(hwnd, '\x1b');
+        chord(hwnd, &ctrl_shift, 'w');
+        checks.soon("then it does not ask for a tab", || tabs() == 1);
+        line(hwnd, "yes");
+        wait(500);
+        unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+        checks.soon("nor for the window", || child.try_wait().is_ok_and(|s| s.is_some_and(|s| s.success())));
+
+        let inits = std::fs::read_to_string(format!("{shots}/inits")).unwrap_or_default();
+        let inits = inits.split_whitespace().collect::<Vec<_>>().join(",");
+        let left = || {
+            let ps = Command::new("wsl.exe").args(["-e", "ps", "-o", "args=", "-p", &inits, "--ppid", &inits]).output();
+            String::from_utf8_lossy(&ps.expect("run ps in WSL").stdout).into_owned()
+        };
+        checks.soon("nothing is left in WSL", || left().is_empty());
+        println!("{inits} {}", left());
+        let _ = child.kill();
+        checks.finish();
+    }
+
     fn files(program: &str, shots: &str) {
         let checks = Checks::default();
         // Connections of this test must not reach a computer.
@@ -1295,17 +1358,17 @@ mod windows {
         prompts(program, 2);
         let tabs = saved_tabs(program);
         settings(hwnd);
-        click(hwnd, button, 792);
+        click(hwnd, button, 868);
         sleep(Duration::from_secs(2));
         shot(hwnd, "found");
         checks.check("nothing is installed before the user says so", installed(0) && left() == 0);
-        click(hwnd, button, 792);
+        click(hwnd, button, 868);
         checks.soon("the new program is installed", || installed(1));
         shot(hwnd, "installed");
         checks.check("the old one stays while it runs", left() == 1);
         line(hwnd, "sleep 100");
         sleep(Duration::from_millis(500));
-        click(hwnd, button, 792);
+        click(hwnd, button, 868);
         shot(hwnd, "question");
         key(hwnd, '\n');
         let second = next(child, job);
@@ -1314,7 +1377,7 @@ mod windows {
 
         *release.lock().unwrap() = ("99.0.2", version(2));
         settings(second.1);
-        click(second.1, automatic, 792);
+        click(second.1, automatic, 868);
         checks.soon("turning it on updates at once", || installed(2));
         checks.soon("the program from before is removed", || left() == 1);
         settings(second.1);
@@ -1374,6 +1437,7 @@ mod windows {
             "copying" => Some(copying as _),
             "two-windows" => Some(two_windows as _),
             "panes" => Some(panes as _),
+            "closing" => Some(closing as _),
             "files" => Some(files as _),
             "saving" => Some(saving as _),
             "updating" => Some(updating as _),

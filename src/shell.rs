@@ -113,6 +113,8 @@ pub struct Report {
     pub folder: String,
     /// Whether the shell has shown a prompt. For the window to take.
     pub prompt: bool,
+    /// Whether it has ever shown one. Not when WSL has stopped, because the user did not end the shell.
+    pub prompted: bool,
     /// Whether the shell is running a command.
     pub busy: bool,
     /// A command that has ended, and whether it did what it should. For the window to take.
@@ -168,7 +170,7 @@ impl Report {
         let Ok(text) = str::from_utf8(text) else { return String::new() };
         if let Some(folder) = text.strip_prefix("9;9;") {
             self.folder = folder.trim_matches('"').into();
-            (self.prompt, self.busy) = (true, false);
+            (self.prompt, self.prompted, self.busy) = (true, true, false);
             self.states.retain(|(_, state)| matches!(state, State::Done | State::Failed));
         } else if let Some(code) = text.strip_prefix("133;D").filter(|_| self.busy) {
             // The user stops a command with Ctrl+C, and sees that.
@@ -230,6 +232,12 @@ mod tests {
         assert_eq!((report.folder.as_str(), report.busy), ("/home/me/中文 x", true));
         let report = after(&format!("{started}ok\x1b]0;title\x07\x1b]9;9;\"C:\\tmp\"\x1b\\"));
         assert_eq!((report.folder.as_str(), report.busy), ("C:\\tmp", false));
+    }
+
+    #[test]
+    fn a_shell_that_ends_before_its_first_prompt_did_not_work() {
+        assert!(!after("bash: no such file\r\n").prompted);
+        assert!(after("\x1b]9;9;/\x07$ exit\r\n\x1b]133;C\x07logout\r\n").prompted);
     }
 
     #[test]

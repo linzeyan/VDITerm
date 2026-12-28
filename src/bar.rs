@@ -752,6 +752,12 @@ fn panel(
         let at = row(ui, 40.0);
         ui.painter().text(at.min, Align2::LEFT_TOP, hint, regular(), MUTED);
 
+        heading(ui, "關閉");
+        let at = row(ui, ROW);
+        if choice(ui, at, "有程式在執行時先問", Some(if settings.ask { "開" } else { "關" }), settings.ask) {
+            changed.ask = !settings.ask;
+        }
+
         heading(ui, "更新");
         let [left, right] = halves(row(ui, ROW), GAP);
         if choice(ui, left, "自動更新", Some(if settings.update { "開" } else { "關" }), settings.update) {
@@ -898,7 +904,7 @@ mod tests {
 
     const W: usize = 1000;
     /// High enough to show all settings without scrolling.
-    const H: usize = 2400;
+    const H: usize = 2500;
     const LEFT: PointerButton = PointerButton::Primary;
 
     struct Rig {
@@ -1267,6 +1273,8 @@ mod tests {
         assert_eq!(rig.choose("5 萬行", None), Some(Action::Change(Settings { scrollback: 50_000, ..old.clone() })));
         let underline = Settings { cursor: CURSORS[2].1, ..old.clone() };
         assert_eq!(rig.choose("底線", None), Some(Action::Change(underline)));
+        let quiet = Settings { ask: false, ..old.clone() };
+        assert_eq!(rig.choose("有程式在執行時先問", Some("")), Some(Action::Change(quiet)));
         assert_eq!(rig.choose("自動更新", Some("")), Some(Action::Change(Settings { update: false, ..old.clone() })));
         assert_eq!(rig.choose("WSL", None), None, "already chosen");
         assert_eq!(rig.choose("關閉窗格", Some("")), Some(Action::Record(Some(4))));

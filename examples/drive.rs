@@ -851,6 +851,16 @@ mod windows {
         chord(hwnd, &[VK_MENU, VK_SHIFT], 'w');
         wait(300);
 
+        let enter = format!("{}/enter", in_wsl(shots));
+        let got = || std::fs::read_to_string(format!("{shots}/enter")).unwrap_or_default();
+        line(hwnd, &format!(r"printf '\e[>1u'; read -rsn7 x; echo ${{x#?}} >{enter}"));
+        wait(500);
+        chord(hwnd, &[VK_CONTROL], '\n');
+        checks.soon("a program that asks can tell Ctrl+Enter from Enter", || got() == "[13;5u\n");
+        format!("echo shell >{enter}").chars().for_each(|c| key(hwnd, c));
+        chord(hwnd, &[VK_CONTROL], '\n');
+        checks.soon("for the shell they are the same", || got() == "shell\n");
+
         line(hwnd, "seq 300");
         chord(hwnd, &ctrl_shift, 'f');
         "29".chars().for_each(|c| key(hwnd, c));

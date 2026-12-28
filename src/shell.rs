@@ -117,6 +117,8 @@ pub struct Report {
     pub prompted: bool,
     /// Whether the shell is running a command.
     pub busy: bool,
+    /// Whether a program asked to tell keys such as Ctrl+Enter from Enter (the keyboard protocol of kitty).
+    pub keys: bool,
     /// A command that has ended, and whether it did what it should. For the window to take.
     pub ended: Option<bool>,
     /// What programs say they are doing (OSC 7501), by the names they give to their parts.
@@ -148,6 +150,17 @@ impl Report {
         while let Some(start) = bytes[from..].iter().position(|&b| b == 0x1b).map(|at| from + at) {
             let text = &bytes[start + 1..];
             from = start + 1;
+            if let [b'[', rest @ ..] = text {
+                match rest.iter().position(|b| !(b' '..=b'?').contains(b)) {
+                    Some(end) if rest[end] == b'u' => reply += &self.keyboard(&rest[..end]),
+                    None if rest.len() < LONGEST => {
+                        self.rest = bytes[start..].to_vec();
+                        return reply;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if text.first().is_some_and(|&b| b != b']') {
                 continue;
             }
@@ -166,11 +179,22 @@ impl Report {
         reply
     }
 
+    /// Only the first flag of the protocol matters here.
+    fn keyboard(&mut self, text: &[u8]) -> String {
+        match text {
+            b"?" => return format!("\x1b[?{}u", u8::from(self.keys)),
+            [b'>', flags @ ..] => self.keys = flags.last().is_some_and(|digit| digit % 2 == 1),
+            [b'<', ..] => self.keys = false,
+            _ => {}
+        }
+        String::new()
+    }
+
     fn report(&mut self, text: &[u8], end: &str) -> String {
         let Ok(text) = str::from_utf8(text) else { return String::new() };
         if let Some(folder) = text.strip_prefix("9;9;") {
             self.folder = folder.trim_matches('"').into();
-            (self.prompt, self.prompted, self.busy) = (true, true, false);
+            (self.prompt, self.prompted, self.busy, self.keys) = (true, true, false, false);
             self.states.retain(|(_, state)| matches!(state, State::Done | State::Failed));
         } else if let Some(code) = text.strip_prefix("133;D").filter(|_| self.busy) {
             // The user stops a command with Ctrl+C, and sees that.
@@ -272,5 +296,18 @@ mod tests {
         assert_eq!(read("\x1b]7501;?\x1b\\").1, "\x1b]7501;?\x1b\\");
         assert_eq!(read("\x1b]7501;?\x07").1, "\x1b]7501;?\x07");
         assert_eq!(read("7501;?").1, "");
+    }
+
+    #[test]
+    fn a_program_can_ask_to_tell_ctrl_enter_from_enter() {
+        assert_eq!(read("\x1b[31m\x1b[?u\x1b[c").1, "\x1b[?0u");
+        let asked = "\x1b[<u\x1b[>5u\x1b[>4;2m\x1b[?25l\x1b[u";
+        assert_eq!((after(asked).keys, read(&format!("{asked}\x1b[?u")).1.as_str()), (true, "\x1b[?1u"));
+        assert!(!after("\x1b[>4u").keys, "it asked for something else");
+        assert!(!after(&format!("{asked}\x1b[<u")).keys);
+        assert!(
+            !after(&format!("{asked}\x1b]9;9;/\x07$ ")).keys,
+            "it was killed, and the shell does not know the keys"
+        );
     }
 }

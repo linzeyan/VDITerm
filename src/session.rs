@@ -161,7 +161,9 @@ impl Session {
     }
 
     pub fn mode(&self) -> TermMode {
-        *self.term.lock().mode()
+        let mut mode = *self.term.lock().mode();
+        mode.set(TermMode::DISAMBIGUATE_ESC_CODES, self.report.lock().unwrap().keys);
+        mode
     }
 
     /// All of the scrollback and the screen.

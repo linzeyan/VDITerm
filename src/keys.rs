@@ -20,6 +20,9 @@ pub fn encode(key: &Key, mods: ModifiersState, mode: TermMode) -> Option<Vec<u8>
 
     let out = match key {
         Key::Named(named) => match named {
+            NamedKey::Enter if ctrl && mode.contains(TermMode::DISAMBIGUATE_ESC_CODES) => {
+                format!("\x1b[13;{modifier}u")
+            }
             NamedKey::Enter if shift => "\x1b\r".into(),
             NamedKey::Enter => alt_prefix("\r"),
             NamedKey::Backspace => alt_prefix(if ctrl { "\x17" } else { "\x7f" }),
@@ -96,6 +99,15 @@ mod tests {
         let none = ModifiersState::empty();
         assert_eq!(named(NamedKey::Enter, none, TermMode::empty()), b"\r");
         assert_eq!(named(NamedKey::Enter, ModifiersState::SHIFT, TermMode::empty()), b"\x1b\r");
+    }
+
+    #[test]
+    fn control_enter_differs_from_enter_only_for_programs_that_asked() {
+        let (ctrl, asked) = (ModifiersState::CONTROL, TermMode::DISAMBIGUATE_ESC_CODES);
+        assert_eq!(named(NamedKey::Enter, ctrl, TermMode::empty()), b"\r");
+        assert_eq!(named(NamedKey::Enter, ctrl, asked), b"\x1b[13;5u");
+        assert_eq!(named(NamedKey::Enter, ModifiersState::empty(), asked), b"\r");
+        assert_eq!(named(NamedKey::Enter, ModifiersState::SHIFT, asked), b"\x1b\r");
     }
 
     #[test]

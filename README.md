@@ -68,11 +68,28 @@ shell 結束（`exit`、`logout`、Ctrl+D）時窗格馬上自己關閉，不會
 
 不限 Claude Code，vim、`top`、ssh 也一樣。分頁裡只有一個窗格又沒有程式在執行時，Alt+Z 會送進 shell；只有一個窗格時，Alt+X 一律送進程式。
 
-固定的按鍵，不能改：
+### Claude Code 用 Ctrl+Enter 發送
+
+在 Claude Code 的設定資料夾（預設 `~/.claude`）放 `keybindings.json`，存檔後開著的也會立刻套用：
+
+```json
+{
+  "bindings": [
+    { "context": "Chat", "bindings": { "enter": "chat:newline", "ctrl+enter": "chat:submit" } }
+  ]
+}
+```
+
+之後 Enter 只換行。`/` 指令也要按 Ctrl+Enter 才執行，選單開著時用 Tab 補完。Ctrl+Enter 和 Enter 分不出來的終端機不能這樣設，訊息會送不出去；v0.2.1 和更早的 VDITerm 也是。
+
+### 固定的按鍵
+
+這些不能改：
 
 | 按鍵 | 作用 |
 |---|---|
 | Shift+Enter | 在 Claude Code 裡換行 |
+| Ctrl+Enter | 在 shell 裡和 Enter 相同。Claude Code 分得出來，可以[設成用它發送](#claude-code-用-ctrlenter-發送) |
 | Ctrl+Backspace | 刪一個字詞 |
 | Shift+PageUp、Shift+PageDown | 往上、往下捲一頁 |
 | Enter、Shift+Enter | 搜尋時：往上找、往下找。右邊的「3／120」是從最上面算起的第 3 個，共 120 個；畫面上每一個都會標成橘色 |

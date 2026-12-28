@@ -361,6 +361,25 @@ impl App {
         }
     }
 
+    /// Fold panes of the active tab, or bring them back. A program alone in its tab leaves its place to a new shell.
+    /// Returns false if there is nothing to fold.
+    fn fold(&mut self, fill: bool) -> bool {
+        let content = self.content();
+        if let Some(session) = self.focused().filter(|s| !fill && s.busy())
+            && self.tabs[self.active].tree.ids().len() == 1
+        {
+            let (id, shell, folder, size) = (session.id, session.shell, session.folder(), session.size);
+            let Some(new) = self.spawn(shell, &folder, size) else { return true };
+            self.tabs[self.active].tree.split(id, new, true);
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else { return false };
+        let next = if fill { tab.tree.fill(tab.focus) } else { tab.tree.fold(content, tab.focus) };
+        let Some(next) = next else { return false };
+        self.layout();
+        self.focus(next);
+        true
+    }
+
     fn select(&mut self, tab: usize) {
         self.finish_name();
         self.report_focus(false);
@@ -389,14 +408,14 @@ impl App {
     /// The user is looking at the active tab.
     fn seen(&mut self) {
         let Some(tab) = self.tabs.get(self.active).filter(|_| self.focused) else { return };
-        let ids = tab.tree.ids();
+        let ids = tab.tree.shown();
         self.sessions.iter_mut().filter(|s| ids.contains(&s.id)).for_each(|s| s.unseen = None);
         self.repaint_bar();
     }
 
     /// Something happened in a pane. Mark its tab until the user looks at it.
     fn notice(&mut self, id: usize, state: State) {
-        if self.focused && self.tabs.get(self.active).is_some_and(|tab| tab.tree.ids().contains(&id)) {
+        if self.focused && self.tabs.get(self.active).is_some_and(|tab| tab.tree.shown().contains(&id)) {
             return;
         }
         if let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) {
@@ -574,7 +593,8 @@ impl App {
                 files: self.files.as_ref().map(|files| (files, content.x as f32 / scale as f32)),
                 preedit: &self.preedit,
                 busy,
-                split: tab.tree.ids().len() > 1,
+                split: tab.tree.shown().len() > 1,
+                folds: busy || tab.tree.ids().len() > 1,
                 reopen: !self.closed.is_empty(),
                 update: &self.update,
             };
@@ -590,7 +610,7 @@ impl App {
             if over && changed {
                 self.sessions.iter_mut().for_each(|s| s.view.reset());
             }
-            for id in tab.tree.ids() {
+            for id in tab.tree.shown() {
                 let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) else { continue };
                 let focused = id == tab.focus;
                 let preedit = if focused && !elsewhere { self.preedit.as_str() } else { "" };
@@ -709,7 +729,7 @@ impl App {
     /// The panes that get what the user types.
     fn receivers(&mut self) -> impl Iterator<Item = &mut Session> {
         let panes = match self.tabs.get(self.active) {
-            Some(tab) if self.together => tab.tree.ids(),
+            Some(tab) if self.together => tab.tree.shown(),
             Some(tab) => vec![tab.focus],
             None => Vec::new(),
         };
@@ -910,6 +930,7 @@ impl App {
             Command::CloseTab => self.close_tab(event_loop, self.active),
             Command::ClosePane => self.act_asking(event_loop, &[id], Then::Close(vec![id]), "關閉窗格"),
             Command::Split { beside } => self.split(beside),
+            Command::Fold | Command::Fill => return self.fold(command == Command::Fill),
             Command::NextTab => self.select((self.active + 1) % self.tabs.len()),
             Command::PreviousTab => self.select((self.active + self.tabs.len() - 1) % self.tabs.len()),
             Command::Tab(tab) if tab < self.tabs.len() => self.select(tab),
@@ -936,7 +957,7 @@ impl App {
             Command::Files => self.show_files(self.files.is_none()),
             Command::Reopen => self.reopen(),
             Command::Together => {
-                self.together = !self.together && self.tabs[self.active].tree.ids().len() > 1;
+                self.together = !self.together && self.tabs[self.active].tree.shown().len() > 1;
                 self.repaint();
             }
             Command::Save => self.save(),
@@ -1366,10 +1387,12 @@ impl App {
             self.name = None;
         }
         let Tab { tree, mut focus, name } = self.tabs.remove(index);
-        if let Some(tree) = tree.remove(id) {
+        if let Some(mut tree) = tree.remove(id) {
             if focus == id {
-                let panes = tree.areas(self.content());
-                focus = panes.iter().find(|(_, area)| area.contains(x, y)).unwrap_or(&panes[0]).0;
+                if tree.shown().is_empty() {
+                    tree.show(|_| true);
+                }
+                focus = tree.at(self.content(), x, y).unwrap_or(focus);
             }
             self.tabs.insert(index, Tab { tree, focus, name });
         } else if self.tabs.is_empty() {
@@ -1388,7 +1411,7 @@ impl App {
 
     /// Do what the terminal of a session says.
     fn hear(&mut self, event_loop: &ActiveEventLoop, id: usize, event: Event) {
-        let visible = self.tabs.get(self.active).is_some_and(|tab| tab.tree.ids().contains(&id));
+        let visible = self.tabs.get(self.active).is_some_and(|tab| tab.tree.shown().contains(&id));
         let theme = self.settings.theme;
         let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) else { return };
         match event {

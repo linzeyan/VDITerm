@@ -15,6 +15,10 @@ pub enum Command {
     Split {
         beside: bool,
     },
+    /// Put this pane away, or bring the ones back that were.
+    Fold,
+    /// Show only one pane of the tab, and each time another one.
+    Fill,
     NextTab,
     PreviousTab,
     Focus(Direction),
@@ -38,7 +42,7 @@ pub enum Command {
 }
 
 /// What each shortcut does, its name in the settings, and the keys it has until the user changes them.
-pub const SHORTCUTS: [(Command, &str, &str); 34] = [
+pub const SHORTCUTS: [(Command, &str, &str); 36] = [
     (Command::NewTab, "新分頁", "Ctrl+Shift+T"),
     (Command::Open(0), "新分頁：WSL", "Ctrl+Shift+1"),
     (Command::Open(1), "新分頁：PowerShell", "Ctrl+Shift+2"),
@@ -46,6 +50,8 @@ pub const SHORTCUTS: [(Command, &str, &str); 34] = [
     (Command::ClosePane, "關閉窗格", "Alt+Shift+W"),
     (Command::Split { beside: true }, "左右分割", "Alt+D"),
     (Command::Split { beside: false }, "上下分割", "Alt+Shift+D"),
+    (Command::Fold, "收合窗格", "Alt+Z"),
+    (Command::Fill, "佔滿分頁", "Alt+X"),
     (Command::Focus(Direction::Left), "到左邊窗格", "Alt+Left"),
     (Command::Focus(Direction::Right), "到右邊窗格", "Alt+Right"),
     (Command::Focus(Direction::Up), "到上面窗格", "Alt+Up"),

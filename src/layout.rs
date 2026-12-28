@@ -80,7 +80,7 @@ pub struct Saved {
 pub fn write(tabs: &[Tab], active: usize, pane: impl Fn(usize) -> (Shell, String)) -> String {
     fn lines(tree: &Tree, focus: usize, pane: &impl Fn(usize) -> (Shell, String), text: &mut String) {
         match tree {
-            Tree::Pane(id) => {
+            Tree::Pane(id) | Tree::Folded(id) => {
                 let (shell, folder) = pane(*id);
                 *text += &format!("pane\t{}\t{}\t{}\n", shell.name, *id == focus, one_line(&folder));
             }
@@ -158,6 +158,17 @@ mod tests {
         let panes: Vec<_> = folders.iter().enumerate().map(|(i, f)| (SHELLS[i % 2], f.to_string())).collect();
         let text = write(&tabs, 1, |id| panes[id].clone());
         assert_eq!(read(&text), Some(Saved { tabs, active: 1, panes }));
+    }
+
+    #[test]
+    fn a_folded_pane_is_saved_like_the_others() {
+        let mut tree = Tree::Pane(0);
+        tree.split(0, 1, true);
+        let mut tabs = [Tab { tree, focus: 1, name: String::new() }];
+        let text = |tabs: &[Tab]| write(tabs, 0, |id| (SHELLS[id], "/".into()));
+        let before = text(&tabs);
+        tabs[0].tree.show(|id| id == 1);
+        assert_eq!(text(&tabs), before);
     }
 
     #[test]

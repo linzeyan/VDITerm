@@ -5,8 +5,8 @@
 //! The command "features" takes screenshots of everything else instead of measuring.
 //! The commands "stress-held", "stress-repeated" and "stress-full" do each thing many times, and print what it costs and
 //! what it leaves behind. "soak-60" does a bit of everything again and again for 60 minutes.
-//! The commands "copying", "two-windows", "panes", "closing", "files", "saving" and "updating" check what they do, and fail if it
-//! is wrong. "copying" replaces what the user has in the clipboard. "updating" needs a VDITerm.exe that was built to look
+//! The commands "copying", "two-windows", "panes", "folding", "closing", "files", "saving" and "updating" check what they
+//! do, and fail if it is wrong. "copying" replaces what the user has in the clipboard. "updating" needs a VDITerm.exe that was built to look
 //! for releases at `RELEASES`. All of these can run at the same time, each with a VDITerm.exe in a folder of its own.
 //!
 //! "app" is VDITerm alone; "all" adds the Windows console host and wsl.exe it started.
@@ -881,6 +881,90 @@ mod windows {
         checks.finish();
     }
 
+    /// With a program that says what it is told: the keys, and the size of its window.
+    fn folding(program: &str, shots: &str) {
+        const FOCUSED: u32 = 0x3b8eea;
+        let checks = Checks::default();
+        let (child, _, hwnd, _) = start(program);
+        let wait = |ms| sleep(Duration::from_millis(ms));
+        let mut area: RECT = unsafe { zeroed() };
+        unsafe { GetClientRect(hwnd, &mut area) };
+        let shot = |name: &str| {
+            wait(400);
+            screenshot(hwnd, &format!("{shots}/{name}.ppm"));
+        };
+        let alt = [VK_MENU];
+        // Whether the left pane has the focus, and the right one. A pane alone has no border.
+        let focused = || [1, area.right as isize - 1].map(|x| color(hwnd, x, 500) == FOCUSED);
+        let panes = || saved_tabs(program).lines().filter(|line| line.starts_with("pane\t")).count();
+        let said = || std::fs::read_to_string(format!("{shots}/said")).unwrap_or_default();
+        let sizes = || said().lines().filter(|line| line.contains(' ')).count();
+        let to = format!("{}/said", in_wsl(shots));
+        focus(hwnd);
+
+        line(hwnd, "cd /usr/lib");
+        until(|| saved_tabs(program).contains("/usr/lib"));
+        chord(hwnd, &alt, 'z');
+        chord(hwnd, &alt, 'x');
+        wait(1500);
+        checks.check("a shell alone in its tab is not folded", panes() == 1);
+        chord(hwnd, &[VK_CONTROL], 'c');
+        line(hwnd, &format!("trap 'stty size >>{to}' WINCH; while read x; do echo got-$x >>{to}; done"));
+        wait(500);
+        chord(hwnd, &alt, 'z');
+        checks.soon("a program leaves its place to a shell in the same folder", || {
+            saved_tabs(program).matches("\t/usr/lib").count() == 2 && focused() == [false, false]
+        });
+        wait(2000);
+        shot("folded");
+        line(hwnd, &format!("echo shell >>{to}"));
+        checks.soon("the shell gets the keys, and the program is not told a new size", || said() == "shell\n");
+
+        chord(hwnd, &alt, 'z');
+        checks.soon("the program comes back beside the shell", || focused() == [true, false]);
+        line(hwnd, "beside");
+        checks.soon("and gets the keys", || said().ends_with("got-beside\n"));
+        // The shell runs the trap when the line is complete.
+        checks.check("and was told its new size", sizes() == 1);
+        shot("beside");
+        chord(hwnd, &alt, 'z');
+        checks.soon("it is folded again", || focused() == [false, false]);
+        chord(hwnd, &alt, 'x');
+        wait(500);
+        line(hwnd, "alone");
+        checks.soon("then it fills the tab", || said().ends_with("got-alone\n") && focused() == [false, false]);
+        let before = sizes();
+        chord(hwnd, &alt, 'x');
+        wait(500);
+        line(hwnd, &format!("echo again >>{to}"));
+        checks.soon("and then the shell does", || said().ends_with("again\n") && focused() == [false, false]);
+        (0..4).for_each(|_| {
+            chord(hwnd, &alt, 'x');
+            wait(300);
+        });
+
+        line(hwnd, "exit");
+        checks.soon("without the shell the program is alone", || panes() == 1 && focused() == [false, false]);
+        line(hwnd, "last");
+        checks.soon("and gets the keys again", || said().ends_with("got-last\n"));
+        checks.check("it kept its size while they took turns", sizes() == before);
+        chord(hwnd, &[VK_CONTROL], 'c');
+        println!("{}", said());
+
+        line(hwnd, "sleep 4; false");
+        chord(hwnd, &alt, 'z');
+        checks.soon("a command that fails while it is folded is shown on the tab", || color(hwnd, 40, 20) == 0xf14c4c);
+        shot("failed");
+        click(hwnd, 220 + 55, 16);
+        shot("menu");
+        key(hwnd, '\x1b');
+        chord(hwnd, &alt, 'z');
+        checks.soon("until the user looks at it", || color(hwnd, 40, 20) != 0xf14c4c && focused() == [true, false]);
+
+        close(child, hwnd);
+        checks.finish();
+    }
+
     fn closing(program: &str, shots: &str) {
         let checks = Checks::default();
         let (mut child, _, hwnd, _) = start(program);
@@ -1437,6 +1521,7 @@ mod windows {
             "copying" => Some(copying as _),
             "two-windows" => Some(two_windows as _),
             "panes" => Some(panes as _),
+            "folding" => Some(folding as _),
             "closing" => Some(closing as _),
             "files" => Some(files as _),
             "saving" => Some(saving as _),

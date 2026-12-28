@@ -71,6 +71,7 @@ const COMPUTER: &str = "\u{e968}";
 const COPY: &str = "\u{e8c8}";
 const ENTER: &str = "\u{e756}";
 const FOLDER: &str = "\u{f12b}";
+const DOCK: &str = "\u{e90c}";
 const KEYBOARD: &str = "\u{e765}";
 const OPEN: &str = "\u{e8a7}";
 const PAGE: &str = "\u{e7c3}";
@@ -146,8 +147,10 @@ pub struct Shown<'a> {
     pub preedit: &'a str,
     /// Whether a program is running in the focused pane.
     pub busy: bool,
-    /// Whether the active tab has more than one pane.
+    /// Whether the active tab shows more than one pane.
     pub split: bool,
+    /// Whether the active tab has something to fold, or to bring back.
+    pub folds: bool,
     /// Whether a tab was closed that can be opened again.
     pub reopen: bool,
     pub update: &'a update::State,
@@ -904,7 +907,7 @@ mod tests {
 
     const W: usize = 1000;
     /// High enough to show all settings without scrolling.
-    const H: usize = 2500;
+    const H: usize = 2600;
     const LEFT: PointerButton = PointerButton::Primary;
 
     struct Rig {
@@ -918,6 +921,7 @@ mod tests {
         files: Option<Files>,
         busy: bool,
         split: bool,
+        folds: bool,
         reopen: bool,
         update: update::State,
         pixels: Vec<u32>,
@@ -941,6 +945,7 @@ mod tests {
                 files: None,
                 busy: false,
                 split: true,
+                folds: true,
                 reopen: true,
                 update: update::State::Unknown,
                 pixels: vec![0; W * H],
@@ -966,6 +971,7 @@ mod tests {
                 preedit: "",
                 busy: self.busy,
                 split: self.split,
+                folds: self.folds,
                 reopen: self.reopen,
                 update: &self.update,
             };
@@ -1069,6 +1075,7 @@ mod tests {
             ("PowerShell", Command::Open(1)),
             ("SSH 主機", Command::Hosts),
             ("重新打開分頁", Command::Reopen),
+            ("收合窗格", Command::Fold),
             ("另存捲動紀錄", Command::Save),
             ("設定", Command::Settings),
         ] {
@@ -1082,9 +1089,9 @@ mod tests {
     #[test]
     fn the_menu_does_not_offer_what_would_do_nothing() {
         let mut rig = Rig::new(1, false, Settings::default());
-        (rig.split, rig.reopen) = (false, false);
+        (rig.split, rig.folds, rig.reopen) = (false, false, false);
         assert_eq!(rig.choose(CHEVRON, None), None);
-        for name in ["重新打開分頁", "同時輸入"] {
+        for name in ["重新打開分頁", "收合窗格", "同時輸入"] {
             assert_eq!(rig.click(menu_id(name), LEFT), None, "{name}");
             assert_eq!(rig.bar.popup, Some(Popup::Menu), "{name}");
         }

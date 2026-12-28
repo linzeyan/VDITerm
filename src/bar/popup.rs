@@ -53,6 +53,7 @@ pub fn show(
                 let bold = name == shown.settings.shell.name;
                 let usable = match command {
                     Command::Reopen => shown.reopen,
+                    Command::Fold => shown.folds,
                     Command::Together => shown.split,
                     _ => true,
                 };
@@ -65,6 +66,7 @@ pub fn show(
                 Line::Rule,
                 entry(UNDO, "重新打開分頁", Command::Reopen),
                 entry(FOLDER, "檔案", Command::Files),
+                entry(DOCK, "收合窗格", Command::Fold),
                 entry(KEYBOARD, "同時輸入", Command::Together),
                 entry(SAVE, "另存捲動紀錄", Command::Save),
                 Line::Rule,

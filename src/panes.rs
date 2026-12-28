@@ -38,6 +38,8 @@ impl Area {
 #[derive(Debug, PartialEq)]
 pub enum Tree {
     Pane(usize),
+    /// A pane that takes no space until the user wants to see it again.
+    Folded(usize),
     /// `share` is how much of the space the first one gets, out of 1.
     Split {
         beside: bool,
@@ -47,17 +49,83 @@ pub enum Tree {
 }
 
 impl Tree {
+    /// Where the panes are, without the folded ones.
     pub fn areas(&self, area: Area) -> Vec<(usize, Area)> {
         match self {
             Tree::Pane(id) => vec![(*id, area)],
-            Tree::Split { beside, share, halves } => {
-                halves.iter().zip(area.halves(*beside, *share)).flat_map(|(half, area)| half.areas(area)).collect()
-            }
+            Tree::Folded(_) => Vec::new(),
+            Tree::Split { beside, share, halves } => halves
+                .iter()
+                .zip(parts(halves, area, *beside, *share))
+                .flat_map(|(half, area)| half.areas(area))
+                .collect(),
         }
     }
 
+    /// All panes, also the folded ones.
     pub fn ids(&self) -> Vec<usize> {
+        match self {
+            Tree::Pane(id) | Tree::Folded(id) => vec![*id],
+            Tree::Split { halves, .. } => halves.iter().flat_map(Tree::ids).collect(),
+        }
+    }
+
+    /// The panes that are not folded.
+    pub fn shown(&self) -> Vec<usize> {
         self.areas(Area::default()).into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// Whether all of it is folded.
+    fn hidden(&self) -> bool {
+        match self {
+            Tree::Pane(_) => false,
+            Tree::Folded(_) => true,
+            Tree::Split { halves, .. } => halves.iter().all(Tree::hidden),
+        }
+    }
+
+    /// Fold all panes but these.
+    pub fn show(&mut self, these: impl Fn(usize) -> bool + Copy) {
+        match self {
+            Tree::Pane(id) | Tree::Folded(id) => {
+                *self = if these(*id) { Tree::Pane(*id) } else { Tree::Folded(*id) };
+            }
+            Tree::Split { halves, .. } => halves.iter_mut().for_each(|half| half.show(these)),
+        }
+    }
+
+    /// The first folded pane after this one, starting over at the end.
+    fn next_folded(&self, id: usize) -> Option<usize> {
+        let (mut ids, shown) = (self.ids(), self.shown());
+        let at = ids.iter().position(|pane| *pane == id)?;
+        ids.rotate_left(at);
+        ids.into_iter().find(|id| !shown.contains(id))
+    }
+
+    /// Fold a pane, or show all panes if any is folded. Returns the one to go to, or None for a pane alone in its tab.
+    pub fn fold(&mut self, area: Area, id: usize) -> Option<usize> {
+        if let Some(back) = self.next_folded(id) {
+            self.show(|_| true);
+            return Some(back);
+        }
+        let panes = self.areas(area);
+        let (x, y) = panes.iter().find(|(pane, _)| *pane == id).filter(|_| panes.len() > 1)?.1.center();
+        self.show(|pane| pane != id);
+        self.at(area, x, y)
+    }
+
+    /// Fold all panes but one: the next folded one, or this one if none is. Returns it, or None for a pane alone in its
+    /// tab.
+    pub fn fill(&mut self, id: usize) -> Option<usize> {
+        let one = self.next_folded(id).or((self.ids().len() > 1).then_some(id))?;
+        self.show(|pane| pane == one);
+        Some(one)
+    }
+
+    /// The pane at a point, or the first one.
+    pub fn at(&self, area: Area, x: f64, y: f64) -> Option<usize> {
+        let panes = self.areas(area);
+        panes.iter().find(|(_, area)| area.contains(x, y)).or(panes.first()).map(|(id, _)| *id)
     }
 
     pub fn split(&mut self, id: usize, new: usize, beside: bool) {
@@ -66,7 +134,7 @@ impl Tree {
                 let halves = Box::new([Tree::Pane(id), Tree::Pane(new)]);
                 *self = Tree::Split { beside, share: 0.5, halves };
             }
-            Tree::Pane(_) => {}
+            Tree::Pane(_) | Tree::Folded(_) => {}
             Tree::Split { halves, .. } => halves.iter_mut().for_each(|half| half.split(id, new, beside)),
         }
     }
@@ -74,7 +142,7 @@ impl Tree {
     /// Add a number to all ids.
     pub fn shift(&mut self, by: usize) {
         match self {
-            Tree::Pane(id) => *id += by,
+            Tree::Pane(id) | Tree::Folded(id) => *id += by,
             Tree::Split { halves, .. } => halves.iter_mut().for_each(|half| half.shift(by)),
         }
     }
@@ -82,7 +150,7 @@ impl Tree {
     /// What is left without that pane: its neighbour takes over the space.
     pub fn remove(self, id: usize) -> Option<Tree> {
         match self {
-            Tree::Pane(pane) => (pane != id).then_some(self),
+            Tree::Pane(pane) | Tree::Folded(pane) => (pane != id).then_some(self),
             Tree::Split { beside, share, halves } => {
                 let [first, second] = *halves;
                 match (first.remove(id), second.remove(id)) {
@@ -98,13 +166,13 @@ impl Tree {
     /// The divider within `reach` of a point: the first pane after it, and whether the panes are side by side.
     pub fn divider(&self, area: Area, at: (f64, f64), reach: usize) -> Option<(usize, bool)> {
         let Tree::Split { beside, share, halves } = self else { return None };
-        let parts = area.halves(*beside, *share);
+        let parts = parts(halves, area, *beside, *share);
         let near = if *beside {
             Area { x: parts[1].x.saturating_sub(reach), w: 2 * reach, ..area }
         } else {
             Area { y: parts[1].y.saturating_sub(reach), h: 2 * reach, ..area }
         };
-        if near.contains(at.0, at.1) {
+        if near.contains(at.0, at.1) && !halves.iter().any(Tree::hidden) {
             return Some((halves[1].ids()[0], *beside));
         }
         halves.iter().zip(parts).find_map(|(half, area)| half.divider(area, at, reach))
@@ -115,7 +183,7 @@ impl Tree {
     pub fn drag(&mut self, area: Area, pane: usize, at: (f64, f64), smallest: (usize, usize)) -> bool {
         let Tree::Split { beside, share, halves } = self else { return false };
         if halves[1].ids()[0] != pane {
-            let parts = area.halves(*beside, *share);
+            let parts = parts(halves, area, *beside, *share);
             return halves.iter_mut().zip(parts).any(|(half, area)| half.drag(area, pane, at, smallest));
         }
         let (at, length, smallest) = if *beside {
@@ -138,6 +206,16 @@ impl Tree {
         let [first, second] = halves.each_ref().map(|half| half.least(width, smallest));
         if *beside == width { (first / share).max(second / (1.0 - share)) } else { first.max(second) }
     }
+}
+
+/// The space of both halves. One with nothing to show leaves it to the other.
+fn parts(halves: &[Tree; 2], area: Area, beside: bool, share: f32) -> [Area; 2] {
+    let share = match halves.each_ref().map(Tree::hidden) {
+        [true, _] => 0.0,
+        [_, true] => 1.0,
+        _ => share,
+    };
+    area.halves(beside, share)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -229,6 +307,50 @@ mod tests {
         }
         let small = Area { w: 30, ..WINDOW };
         assert!(!tree.drag(small, 2, (5.0, 40.0), (12, 9)), "no room at all");
+    }
+
+    #[test]
+    fn a_folded_pane_leaves_its_space_and_comes_back_to_the_same_place() {
+        let mut tree = three();
+        tree.drag(WINDOW, 2, (30.0, 40.0), (10, 10));
+        let before = tree.areas(WINDOW);
+        assert!(tree.fold(WINDOW, 1).is_some_and(|id| id != 1));
+        assert_eq!(tree.areas(WINDOW), [(2, Area { h: 40, ..WINDOW }), (3, Area { y: 72, h: 40, ..WINDOW })]);
+        assert_eq!(tree.ids(), [1, 2, 3], "it still runs, and is saved and closed with its tab");
+        assert_eq!(tree.fold(WINDOW, 3), Some(1), "the user is back in it");
+        assert_eq!(tree.areas(WINDOW), before);
+    }
+
+    #[test]
+    fn one_pane_after_another_fills_the_tab() {
+        let mut tree = three();
+        for (from, to) in [(2, 2), (2, 3), (3, 1), (1, 2)] {
+            assert_eq!(tree.fill(from), Some(to));
+            assert_eq!(tree.areas(WINDOW), [(to, WINDOW)]);
+        }
+        assert_eq!(tree.fold(WINDOW, 2), Some(3));
+        assert_eq!(tree, three());
+        tree.fold(WINDOW, 1);
+        assert_eq!(tree.fill(2), Some(1), "the one that was folded, not the one the user is in");
+    }
+
+    #[test]
+    fn a_pane_alone_in_its_tab_is_never_folded() {
+        let mut tree = Tree::Pane(1);
+        assert_eq!((tree.fold(WINDOW, 1), tree.fill(1)), (None, None));
+        assert_eq!(tree, Tree::Pane(1));
+    }
+
+    #[test]
+    fn only_dividers_between_two_panes_that_are_shown_can_be_dragged() {
+        let mut tree = three();
+        tree.fold(WINDOW, 1);
+        for x in [0.0, 50.0, 100.0] {
+            assert_eq!(tree.divider(WINDOW, (x, 40.0), 4), None);
+        }
+        assert_eq!(tree.divider(WINDOW, (10.0, 72.0), 4), Some((3, false)), "it is as wide as the window now");
+        assert!(tree.drag(WINDOW, 3, (10.0, 52.0), (10, 10)));
+        assert_eq!(tree.areas(WINDOW)[0], (2, Area { h: 20, ..WINDOW }));
     }
 
     #[test]

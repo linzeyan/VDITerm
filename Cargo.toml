@@ -16,6 +16,7 @@ egui_software_backend = { version = "0.0.3", default-features = false, features 
 harfrust = "0.16"
 polling = "3"
 regex-automata = "0.4"
+serde_json = "1"
 softbuffer = "0.4"
 swash = { version = "0.2", default-features = false, features = ["std", "render"] }
 unicode-segmentation = "1"
@@ -30,6 +31,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_Networking_WinInet",
   "Win32_Security_Cryptography",
   "Win32_Storage_FileSystem",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_UI_Controls_Dialogs",
   "Win32_UI_Shell",

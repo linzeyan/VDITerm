@@ -32,10 +32,17 @@ impl Popup {
     }
 }
 
-enum Line<'a> {
-    Rule,
-    Entry { icon: &'a str, name: &'a str, keys: String, bold: bool, usable: bool, action: Action },
+struct Entry<'a> {
+    icon: &'a str,
+    name: &'a str,
+    keys: String,
+    bold: bool,
+    usable: bool,
+    action: Action,
 }
+
+/// None is a rule between the others.
+type Line<'a> = Option<Entry<'a>>;
 
 /// Returns where it is, and what the user chose.
 pub fn show(
@@ -57,48 +64,57 @@ pub fn show(
                     Command::Together => shown.split,
                     _ => true,
                 };
-                Line::Entry { icon, name, keys, bold, usable, action: Action::Run(command) }
+                Some(Entry { icon, name, keys, bold, usable, action: Action::Run(command) })
             };
             let mut lines: Vec<_> =
                 SHELLS.iter().enumerate().map(|(i, shell)| entry("", shell.name, Command::Open(i))).collect();
+            lines.extend(shown.vms.list().iter().map(|machine| {
+                Some(Entry {
+                    icon: MACHINE,
+                    name: &machine.name,
+                    keys: machine.power.name().into(),
+                    bold: shown.settings.shell == Shell::machine(&machine.name),
+                    usable: true,
+                    action: Action::Open(Shell::machine(&machine.name)),
+                })
+            }));
+            lines.push(entry(COMPUTER, "SSH 主機", Command::Hosts));
+            if shown.settings.vms {
+                let (icon, name, action) = (MACHINE, "管理虛擬機", Action::Show(Some(Panel::Machines)));
+                lines.push(Some(Entry { icon, name, keys: String::new(), bold: false, usable: true, action }));
+            }
             lines.extend([
-                entry(COMPUTER, "SSH 主機", Command::Hosts),
-                Line::Rule,
+                None,
                 entry(UNDO, "重新打開分頁", Command::Reopen),
                 entry(FOLDER, "檔案", Command::Files),
                 entry(DOCK, "收合窗格", Command::Fold),
                 entry(KEYBOARD, "同時輸入", Command::Together),
                 entry(SAVE, "另存捲動紀錄", Command::Save),
-                Line::Rule,
+                None,
                 entry(GEAR, "設定", Command::Settings),
             ]);
             if matches!(shown.update, update::State::Installed(_)) {
                 let (keys, action) = (String::new(), Action::Restart);
-                lines.push(Line::Entry {
+                lines.push(Some(Entry {
                     icon: REFRESH,
                     name: "重新啟動以更新",
                     keys,
                     bold: false,
                     usable: true,
                     action,
-                });
+                }));
             }
             menu(ui, more.left_bottom() + vec2(-NEW, 2.0), lines, shown.settings.theme, icons)
         }
         Popup::File(Row { path, folder, .. }, at) => {
-            let entry = |icon, name, usable, what| Line::Entry {
-                icon,
-                name,
-                keys: String::new(),
-                bold: false,
-                usable,
-                action: Action::File(what),
+            let entry = |icon, name, usable, what| {
+                Some(Entry { icon, name, keys: String::new(), bold: false, usable, action: Action::File(what) })
             };
             let path = || path.clone();
             let mut lines = vec![
                 entry(PASTE, "貼上路徑", true, Do::Insert(path())),
                 entry(COPY, "複製路徑", true, Do::Copy(path())),
-                Line::Rule,
+                None,
             ];
             if *folder {
                 lines.extend([
@@ -129,7 +145,7 @@ fn menu(
     theme: &Theme,
     icons: &[Option<TextureHandle>],
 ) -> (Rect, Option<Action>) {
-    let height = |line: &Line| if matches!(line, Line::Rule) { RULE } else { ROW };
+    let height = |line: &Line| if line.is_none() { RULE } else { ROW };
     let size = vec2(MENU, lines.iter().map(height).sum::<f32>() + 2.0 * EDGE);
     let window = ui.ctx().content_rect();
     let area = Rect::from_min_size(at.min(window.max - size - Vec2::splat(EDGE)).max(Pos2::ZERO), size);
@@ -139,7 +155,7 @@ fn menu(
         let high = height(&line);
         let at = Rect::from_min_size(pos2(area.left(), y), vec2(MENU, high)).shrink2(vec2(EDGE, 0.0));
         y += high;
-        let Line::Entry { icon, name, keys, bold, usable, action } = line else {
+        let Some(Entry { icon, name, keys, bold, usable, action }) = line else {
             ui.painter().hline(area.x_range(), at.center().y, Stroke::new(1.0_f32, hover_color(theme)));
             continue;
         };

@@ -4,7 +4,7 @@ use std::io;
 
 use crate::panes::Tree;
 use crate::settings;
-use crate::shell::{SHELLS, Shell};
+use crate::shell::Shell;
 
 #[derive(Debug, PartialEq)]
 pub struct Tab {
@@ -82,7 +82,7 @@ pub fn write(tabs: &[Tab], active: usize, pane: impl Fn(usize) -> (Shell, String
         match tree {
             Tree::Pane(id) | Tree::Folded(id) => {
                 let (shell, folder) = pane(*id);
-                *text += &format!("pane\t{}\t{}\t{}\n", shell.name, *id == focus, one_line(&folder));
+                *text += &format!("pane\t{}\t{}\t{}\n", shell.saved(), *id == focus, one_line(&folder));
             }
             Tree::Split { beside, share, halves } => {
                 *text += &format!("split\t{beside}\t{share}\n");
@@ -114,7 +114,7 @@ pub fn read(text: &str) -> Option<Saved> {
                 if focused == "true" {
                     *focus = panes.len();
                 }
-                panes.push((SHELLS.into_iter().find(|s| s.name == shell)?, fields.next()?.into()));
+                panes.push((Shell::from_saved(shell)?, fields.next()?.into()));
                 Some(Tree::Pane(panes.len() - 1))
             }
             ("split", beside, share) => {
@@ -142,6 +142,7 @@ pub fn read(text: &str) -> Option<Saved> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::SHELLS;
 
     #[test]
     fn what_is_saved_comes_back() {
@@ -155,7 +156,8 @@ mod tests {
             Tab { tree: Tree::Pane(3), focus: 3, name: String::new() },
         ];
         let folders = ["/home/me/中文 x", "", "C:\\tmp", "/"];
-        let panes: Vec<_> = folders.iter().enumerate().map(|(i, f)| (SHELLS[i % 2], f.to_string())).collect();
+        let shells = [SHELLS[0], SHELLS[1], SHELLS[0], Shell::machine("dev")];
+        let panes: Vec<_> = shells.into_iter().zip(folders.map(String::from)).collect();
         let text = write(&tabs, 1, |id| panes[id].clone());
         assert_eq!(read(&text), Some(Saved { tabs, active: 1, panes }));
     }

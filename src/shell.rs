@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
 
 use alacritty_terminal::tty::{self, Options};
 
@@ -15,7 +16,15 @@ pub struct Shell {
 pub const WSL: Shell = Shell { name: "WSL", program: "wsl.exe" };
 pub const POWERSHELL: Shell = Shell { name: "PowerShell", program: "powershell.exe" };
 
+/// Those that are always there. The others are virtual machines.
 pub const SHELLS: [Shell; 2] = [WSL, POWERSHELL];
+
+const MACHINE: &str = "vm.exe";
+/// Before the name of a machine in the settings.
+const MARK: &str = "VM ";
+
+/// To start in a folder, or in the home folder if there is none.
+const IN_FOLDER: &str = r#"cd -- "$0" 2>/dev/null; exec "$@""#;
 
 /// These make a shell send how the last command ended and its folder with every prompt, and a mark when it starts a
 /// command.
@@ -41,6 +50,37 @@ pub struct Start {
 }
 
 impl Shell {
+    /// The virtual machine with this name.
+    pub fn machine(name: &str) -> Self {
+        static NAMES: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+        let mut names = NAMES.lock().unwrap();
+        let known = names.iter().find(|known| **known == name).copied();
+        let name = known.unwrap_or_else(|| {
+            let name = String::from(name).leak();
+            names.push(name);
+            name
+        });
+        Self { name, program: MACHINE }
+    }
+
+    pub fn is_machine(&self) -> bool {
+        self.program == MACHINE
+    }
+
+    pub fn is_linux(&self) -> bool {
+        *self != POWERSHELL
+    }
+
+    /// What the settings call it.
+    pub fn saved(&self) -> String {
+        format!("{}{}", if self.is_machine() { MARK } else { "" }, self.name)
+    }
+
+    pub fn from_saved(text: &str) -> Option<Self> {
+        let machine = text.strip_prefix(MARK).filter(|name| is_name(name)).map(Self::machine);
+        machine.or_else(|| SHELLS.into_iter().find(|shell| shell.name == text))
+    }
+
     /// How to start it in `folder`, or in the home folder if that is empty.
     pub fn start(&self, folder: &str) -> Start {
         let home = std::env::home_dir();
@@ -71,6 +111,19 @@ impl Shell {
             ..Default::default()
         }
     }
+}
+
+/// What to run in a virtual machine, before the program that is a shell for us.
+pub fn in_machine(folder: &str) -> Vec<String> {
+    let folder = if folder.is_empty() { "." } else { folder };
+    let env = [format!("PROMPT_COMMAND={PROMPT_COMMAND}"), format!("PS0={PS0}"), "COLORTERM=truecolor".into()];
+    ["sh", "-c", IN_FOLDER, folder, "env"].map(String::from).into_iter().chain(env).collect()
+}
+
+/// Whether a virtual machine can have this name.
+pub fn is_name(name: &str) -> bool {
+    let inside = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+    (1..=32).contains(&name.len()) && name.chars().all(inside) && !name.starts_with('-') && !name.ends_with('-')
 }
 
 /// To run a script of Linux in the home folder, without a window.
@@ -235,6 +288,18 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shells_are_known_by_what_the_settings_call_them() {
+        let machine = Shell::machine("dev-2");
+        assert_eq!((machine, machine.is_machine(), machine.is_linux()), (Shell::machine("dev-2"), true, true));
+        for (shell, text) in [(WSL, "WSL"), (POWERSHELL, "PowerShell"), (machine, "VM dev-2")] {
+            assert_eq!((shell.saved().as_str(), Shell::from_saved(text)), (text, Some(shell)));
+        }
+        for text in ["", "dev-2", "VM ", "VM Dev", "VM -a", "VM a-", "VM a b", "VM --force"] {
+            assert_eq!(Shell::from_saved(text), None, "{text}");
+        }
+    }
 
     fn after(output: &str) -> Report {
         read(output).0

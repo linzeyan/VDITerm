@@ -1,5 +1,6 @@
 mod files;
 mod popup;
+mod vms;
 
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -23,6 +24,7 @@ use crate::settings::{CELL, CURSORS, LETTER_SPACING, LINE_HEIGHT, PADDING, SCROL
 use crate::shell::{SHELLS, Shell, State};
 use crate::shortcuts::{Command, SHORTCUTS};
 use crate::update::{self, VERSION};
+use crate::vms::{Order, Vms};
 pub use popup::{ALL_HOSTS, Popup, host, matches};
 
 const HEIGHT: f32 = 36.0;
@@ -50,6 +52,8 @@ const AGREE: Color32 = Color32::from_rgb(0x24, 0x72, 0xc8);
 const CLOSE: Color32 = Color32::from_rgb(0xe8, 0x11, 0x23);
 const BRIGHT: Color32 = Color32::WHITE;
 const MUTED: Color32 = Color32::from_rgb(0xb8, 0xb8, 0xb8);
+/// What went wrong.
+const WRONG: Color32 = Color32::from_rgb(0xf5, 0xa6, 0x23);
 /// What cannot be used now.
 const DIM: Color32 = Color32::from_rgb(0x78, 0x78, 0x78);
 
@@ -71,6 +75,7 @@ const COMPUTER: &str = "\u{e968}";
 const COPY: &str = "\u{e8c8}";
 const ENTER: &str = "\u{e756}";
 const FOLDER: &str = "\u{f12b}";
+const MACHINE: &str = "\u{e977}";
 const DOCK: &str = "\u{e90c}";
 const KEYBOARD: &str = "\u{e765}";
 const OPEN: &str = "\u{e8a7}";
@@ -80,6 +85,13 @@ const REFRESH: &str = "\u{e72c}";
 const SAVE: &str = "\u{e74e}";
 const UNDO: &str = "\u{e7a7}";
 const UP: &str = "\u{e74a}";
+
+/// What can be open at the right of the window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Panel {
+    Settings,
+    Machines,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -93,7 +105,8 @@ pub enum Action {
     Connect(String),
     File(Do),
     Open(Shell),
-    ShowSettings(bool),
+    Show(Option<Panel>),
+    Vm(Order),
     Change(Settings),
     /// Wait for new keys for this one of `SHORTCUTS`.
     Record(Option<usize>),
@@ -136,8 +149,8 @@ pub struct Shown<'a> {
     pub settings: &'a Settings,
     /// The font family in use.
     pub font: &'a str,
-    /// Whether the settings are open, at the right of the window.
-    pub panel: bool,
+    pub panel: Option<Panel>,
+    pub vms: &'a Vms,
     pub recording: Option<usize>,
     /// The computers to connect to, when they are known.
     pub hosts: Option<&'a [String]>,
@@ -177,7 +190,8 @@ pub struct Bar {
     started: Instant,
     /// One for each of `SHELLS`.
     icons: Vec<Option<TextureHandle>>,
-    /// How far down the settings are scrolled, and how high they are.
+    /// The panel that was open last, how far down it is scrolled, and how high it is.
+    panel: Option<Panel>,
     scroll: (f32, f32),
     /// Where the list of files started, and how far down it is scrolled.
     files: (String, f32),
@@ -240,6 +254,7 @@ impl Bar {
             textures: TexturesDelta::default(),
             started: Instant::now(),
             icons: icons.into(),
+            panel: None,
             scroll: (0.0, 0.0),
             files: Default::default(),
             fonts: None,
@@ -291,7 +306,7 @@ impl Bar {
 
     /// Handle what the user did since the last call. Returns what that asks for, and whether to paint.
     pub fn update(&mut self, shown: &Shown, scale: f64, (width, height): (usize, usize)) -> (Option<Action>, bool) {
-        let whole = shown.panel || shown.files.is_some() || self.over() || shown.question.is_some();
+        let whole = shown.panel.is_some() || shown.files.is_some() || self.over() || shown.question.is_some();
         let rows = if whole { height } else { Self::height(scale).min(height) };
         let points = vec2(width as f32, rows as f32) / scale as f32;
         let mut input = RawInput {
@@ -309,9 +324,15 @@ impl Bar {
         let out = self.egui.run_ui(input, |ui| {
             ui.data_mut(|data| data.insert_temp(Id::NULL, None::<(Rect, String)>));
             let (top, below) = ui.ctx().content_rect().split_top_bottom_at_y(HEIGHT);
-            if shown.panel {
+            if let Some(panel) = shown.panel {
+                if self.panel.replace(panel) != Some(panel) {
+                    self.scroll.0 = 0.0;
+                }
                 let side = below.with_min_x(below.right() - PANEL);
-                let clicked = panel(ui, side, shown, &mut self.fonts, &mut self.scroll);
+                let clicked = match panel {
+                    Panel::Settings => settings(ui, side, shown, &mut self.fonts, &mut self.scroll),
+                    Panel::Machines => vms::show(ui, side, shown, &mut self.scroll, &mut self.field),
+                };
                 action = action.take().or(clicked);
             }
             if let Some((list, width)) = shown.files {
@@ -577,7 +598,6 @@ type Mark = (fn(Pos2) -> Shape, &'static str);
 /// Not only the colours differ, because not everyone can see those.
 fn mark(state: State) -> Option<Mark> {
     const FAILED: Color32 = Color32::from_rgb(0xf1, 0x4c, 0x4c);
-    const BLOCKED: Color32 = Color32::from_rgb(0xf5, 0xa6, 0x23);
     match state {
         State::Idle => None,
         State::Working => Some((|at| Shape::circle_stroke(at, 3.25, Stroke::new(1.5_f32, ACCENT)), "執行中")),
@@ -593,7 +613,7 @@ fn mark(state: State) -> Option<Mark> {
         State::Blocked => Some((
             |at| {
                 let corners = [vec2(0.0, -4.5), vec2(4.5, 3.5), vec2(-4.5, 3.5)].map(|corner| at + corner);
-                Shape::convex_polygon(corners.into(), BLOCKED, Stroke::NONE)
+                Shape::convex_polygon(corners.into(), WRONG, Stroke::NONE)
             },
             "在等你",
         )),
@@ -627,6 +647,11 @@ fn ask(ui: &mut Ui, Question { title, text, yes: agree }: &Question, theme: &The
 }
 
 fn draw_icon(ui: &Ui, icons: &[Option<TextureHandle>], shell: &Shell, center: Pos2) -> bool {
+    if shell.is_machine() {
+        let color = Color32::from_rgb(0xe9, 0x8a, 0x5b);
+        ui.painter().text(center, Align2::CENTER_CENTER, MACHINE, FontId::proportional(ICON), color);
+        return true;
+    }
     let icon = SHELLS.iter().position(|s| s == shell).and_then(|i| icons[i].as_ref());
     if let Some(icon) = icon {
         let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
@@ -638,7 +663,69 @@ fn draw_icon(ui: &Ui, icons: &[Option<TextureHandle>], shell: &Shell, center: Po
 /// A number to change, by how much at once, and the smallest and largest.
 type Number<'a> = (&'a mut u32, u32, RangeInclusive<u32>);
 
+/// Buttons to make a number smaller or larger. `background` is behind them.
+fn step(
+    ui: &mut Ui,
+    theme: &Theme,
+    background: Color32,
+    at: Rect,
+    name: &str,
+    shown: &str,
+    (number, by, range): Number,
+) {
+    let width = (at.width() / 4.0).min(ROW * 2.0);
+    ui.painter().rect_filled(at, ROUND, background);
+    ui.painter().text(at.center(), Align2::CENTER_CENTER, shown, regular(), BRIGHT);
+    let now = *number;
+    for (sign, at, next) in [
+        ("−", at.with_max_x(at.left() + width), now.saturating_sub(by)),
+        ("+", at.with_min_x(at.right() - width), now + by),
+    ] {
+        let next = next.clamp(*range.start(), *range.end());
+        if next == now {
+            ui.painter().text(at.center(), Align2::CENTER_CENTER, sign, regular(), DIM);
+        } else if button_as(ui, step_id(name, sign), at, sign, None, false, hover_color(theme)).clicked() {
+            *number = next;
+        }
+    }
+}
+
+/// The frame of what is at the right of the window. Returns whether to close it.
 fn panel(
+    ui: &mut Ui,
+    area: Rect,
+    (title, close): (&str, String),
+    theme: &Theme,
+    scroll: &mut (f32, f32),
+    list: impl FnOnce(&mut Ui),
+) -> bool {
+    let hover = hover_color(theme);
+    ui.painter().rect_filled(area, 0.0, strip_color(theme));
+    let (top, below) = area.split_top_bottom_at_y(area.top() + 48.0);
+    let font = FontId::proportional(18.0);
+    ui.painter().text(top.left_center() + vec2(20.0, 0.0), Align2::LEFT_CENTER, title, font, BRIGHT);
+    let cross = Rect::from_center_size(top.right_center() - vec2(32.0, 0.0), Vec2::splat(ROW));
+    let on_cross = button_as(ui, button_id(CROSS, None), cross, CROSS, None, false, hover);
+    hint(ui, &on_cross, || close);
+
+    let inside = below.with_min_x(below.left() + 20.0);
+    ui.scope_builder(UiBuilder::new().max_rect(inside), |ui| {
+        style_scroll_bar(ui, theme);
+        let view = ScrollArea::vertical().scroll_source(ScrollSource::SCROLL_BAR).auto_shrink(false);
+        let view = view.vertical_scroll_offset(scroll.0).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, GAP);
+            list(ui);
+            ui.add_space(20.0);
+        });
+        *scroll = (view.state.offset.y, view.content_size.y);
+    });
+    if scroll.0 > 0.0 {
+        ui.painter().hline(area.x_range(), below.top(), Stroke::new(1.0_f32, hover));
+    }
+    on_cross.clicked()
+}
+
+fn settings(
     ui: &mut Ui,
     area: Rect,
     shown: &Shown,
@@ -648,45 +735,16 @@ fn panel(
     let &Shown { settings, recording, .. } = shown;
     let mut changed = settings.clone();
     let mut action = None;
-    ui.painter().rect_filled(area, 0.0, strip_color(settings.theme));
     let (background, hover) = (color(settings.theme.background), hover_color(settings.theme));
     let choice = |ui: &mut Ui, at: Rect, text: &str, value: Option<&str>, on: bool| {
         ui.painter().rect_filled(at, ROUND, background);
         button(ui, at, text, value, on, hover)
     };
-
-    // Buttons to make a number smaller or larger.
-    let step = |ui: &mut Ui, at: Rect, name: &str, shown: &str, (number, by, range): Number| {
-        let width = (at.width() / 4.0).min(ROW * 2.0);
-        ui.painter().rect_filled(at, ROUND, background);
-        ui.painter().text(at.center(), Align2::CENTER_CENTER, shown, regular(), BRIGHT);
-        let now = *number;
-        for (sign, at, next) in [
-            ("−", at.with_max_x(at.left() + width), now.saturating_sub(by)),
-            ("+", at.with_min_x(at.right() - width), now + by),
-        ] {
-            let next = next.clamp(*range.start(), *range.end());
-            if next == now {
-                ui.painter().text(at.center(), Align2::CENTER_CENTER, sign, regular(), DIM);
-            } else if button_as(ui, step_id(name, sign), at, sign, None, false, hover).clicked() {
-                *number = next;
-            }
-        }
+    let step = |ui: &mut Ui, at: Rect, name: &str, shown: &str, number: Number| {
+        step(ui, settings.theme, background, at, name, shown, number);
     };
 
-    let (top, below) = area.split_top_bottom_at_y(area.top() + 48.0);
-    let title = FontId::proportional(18.0);
-    ui.painter().text(top.left_center() + vec2(20.0, 0.0), Align2::LEFT_CENTER, "設定", title, BRIGHT);
-    let cross = Rect::from_center_size(top.right_center() - vec2(32.0, 0.0), Vec2::splat(ROW));
-    let on_cross = button_as(ui, button_id(CROSS, None), cross, CROSS, None, false, hover);
-    hint(ui, &on_cross, || with_keys("關閉設定", settings, Command::Settings));
-    if on_cross.clicked() {
-        action = Some(Action::ShowSettings(false));
-    }
-
     let list = |ui: &mut Ui| {
-        ui.spacing_mut().item_spacing = vec2(0.0, GAP);
-
         heading(ui, "文字大小");
         let at = row(ui, ROW);
         let percent = format!("{:.0}%", settings.cell as f32 / Settings::default().cell as f32 * 100.0);
@@ -724,9 +782,12 @@ fn panel(
         }
 
         heading(ui, "預設 shell");
-        for (shell, at) in SHELLS.into_iter().zip(halves(row(ui, ROW), GAP)) {
-            if choice(ui, at, shell.name, None, shell == settings.shell) {
-                changed.shell = shell;
+        let machines = shown.vms.list().iter().map(|machine| Shell::machine(&machine.name));
+        for shells in SHELLS.into_iter().chain(machines).collect::<Vec<_>>().chunks(2) {
+            for (&shell, at) in shells.iter().zip(halves(row(ui, ROW), GAP)) {
+                if choice(ui, at, shell.name, None, shell == settings.shell) {
+                    changed.shell = shell;
+                }
             }
         }
 
@@ -781,6 +842,30 @@ fn panel(
         let at = row(ui, 40.0);
         ui.painter().text(at.min, Align2::LEFT_TOP, hint, regular(), MUTED);
 
+        heading(ui, "虛擬機");
+        let at = row(ui, ROW);
+        if choice(ui, at, "虛擬機功能", Some(if settings.vms { "開" } else { "關" }), settings.vms) {
+            changed.vms = !settings.vms;
+        }
+        if settings.vms {
+            let at = row(ui, ROW);
+            if choice(ui, at, "vm.exe 的位置", Some("選擇檔案"), false) {
+                action = Some(Action::Vm(Order::Program));
+            }
+            let at = row(ui, 20.0);
+            match &shown.vms.problem {
+                Some(problem) => write(ui, at, problem, WRONG),
+                None => write_end(ui, at, &crate::vms::program().to_string_lossy(), MUTED),
+            }
+            let at = row(ui, ROW);
+            if choice(ui, at, "管理虛擬機", None, false) {
+                action = Some(Action::Show(Some(Panel::Machines)));
+            }
+        } else {
+            let at = row(ui, 20.0);
+            ui.painter().text(at.min, Align2::LEFT_TOP, "用 vm.exe 開 Ubuntu 虛擬機。關掉不會刪除。", regular(), MUTED);
+        }
+
         heading(ui, "快捷鍵");
         let hint = match recording {
             Some(_) => "按下新的按鍵，要含 Ctrl 或 Alt。\nEsc 不改，Backspace 不設按鍵。",
@@ -811,22 +896,15 @@ fn panel(
         }
         let at = row(ui, 20.0);
         ui.painter().text(at.min, Align2::LEFT_TOP, "完全自願，不會解鎖任何功能。", regular(), MUTED);
-        ui.add_space(20.0);
     };
-    let inside = below.with_min_x(below.left() + 20.0);
-    ui.scope_builder(UiBuilder::new().max_rect(inside), |ui| {
-        style_scroll_bar(ui, settings.theme);
-        let view = ScrollArea::vertical().scroll_source(ScrollSource::SCROLL_BAR).auto_shrink(false);
-        let view = view.vertical_scroll_offset(scroll.0).show(ui, list);
-        *scroll = (view.state.offset.y, view.content_size.y);
-    });
-    if scroll.0 > 0.0 {
-        ui.painter().hline(area.x_range(), below.top(), Stroke::new(1.0_f32, hover));
+    let title = ("設定", with_keys("關閉設定", settings, Command::Settings));
+    if panel(ui, area, title, settings.theme, scroll, list) {
+        action = Some(Action::Show(None));
     }
     action.or_else(|| (changed != *settings).then_some(Action::Change(changed)))
 }
 
-/// Room for the next line of the settings.
+/// Room for the next line of a panel.
 fn row(ui: &mut Ui, height: f32) -> Rect {
     ui.allocate_exact_size(vec2(PANEL - 40.0, height), Sense::hover()).0
 }
@@ -901,13 +979,15 @@ fn write_end(ui: &Ui, area: Rect, text: &str, color: Color32) {
 mod tests {
     use super::files::{file_id, tool_id};
     use super::popup::menu_id;
+    use super::vms::id;
     use super::*;
     use crate::shortcuts::Chord;
+    use crate::vms::{Field, Machine, New, Port, Power, Size};
     use egui::{Modifiers, PointerButton};
 
     const W: usize = 1000;
     /// High enough to show all settings without scrolling.
-    const H: usize = 2600;
+    const H: usize = 2800;
     const LEFT: PointerButton = PointerButton::Primary;
 
     struct Rig {
@@ -915,7 +995,8 @@ mod tests {
         settings: Settings,
         tabs: usize,
         active: usize,
-        panel: bool,
+        panel: Option<Panel>,
+        vms: Vms,
         question: Option<Question>,
         hosts: Vec<String>,
         files: Option<Files>,
@@ -932,7 +1013,7 @@ mod tests {
     }
 
     impl Rig {
-        fn new(tabs: usize, panel: bool, settings: Settings) -> Self {
+        fn new(tabs: usize, panel: Option<Panel>, settings: Settings) -> Self {
             let bar = Bar::new(crate::screen::Screen::new(1.0, &settings).unwrap().font(), 1.0);
             let mut rig = Self {
                 bar,
@@ -940,6 +1021,7 @@ mod tests {
                 tabs,
                 active: 0,
                 panel,
+                vms: Vms::default(),
                 question: None,
                 hosts: vec!["web".into(), "db-1".into(), "db-2".into()],
                 files: None,
@@ -965,6 +1047,7 @@ mod tests {
                 settings: &self.settings,
                 font: "",
                 panel: self.panel,
+                vms: &self.vms,
                 recording: None,
                 hosts: Some(&self.hosts),
                 files: self.files.as_ref().map(|files| (files, 300.0)),
@@ -1023,7 +1106,7 @@ mod tests {
 
     #[test]
     fn a_click_does_what_the_thing_under_the_pointer_says() {
-        let mut rig = Rig::new(2, false, Settings { shell: SHELLS[1], ..Settings::default() });
+        let mut rig = Rig::new(2, None, Settings { shell: SHELLS[1], ..Settings::default() });
         assert_eq!(rig.click(Id::new(("tab", 1)), LEFT), Some(Action::Select(1)));
         assert_eq!(rig.click(Id::new(("close", 1)), LEFT), Some(Action::Close(1)));
         assert_eq!(rig.click(Id::new(("tab", 1)), PointerButton::Middle), Some(Action::Close(1)));
@@ -1034,11 +1117,11 @@ mod tests {
 
     #[test]
     fn the_end_of_the_strip_controls_the_window() {
-        let mut rig = Rig::new(30, false, Settings::default());
+        let mut rig = Rig::new(30, None, Settings::default());
         for (i, action) in [Action::Minimize, Action::Maximize, Action::Quit].into_iter().enumerate() {
             assert_eq!(rig.click(Id::new(("window", i)), LEFT), Some(action));
         }
-        let mut rig = Rig::new(30, false, Settings::default());
+        let mut rig = Rig::new(30, None, Settings::default());
         let free = pos2(W as f32 - 3.0 * WINDOW - GRIP / 2.0, 16.0);
         assert_eq!(rig.click_at(free, LEFT), None);
         assert_eq!(rig.click_at(free, LEFT), Some(Action::Maximize));
@@ -1047,7 +1130,7 @@ mod tests {
 
     #[test]
     fn tabs_are_renamed_with_two_clicks_and_moved_by_dragging() {
-        let mut rig = Rig::new(3, false, Settings::default());
+        let mut rig = Rig::new(3, None, Settings::default());
         let tab = |i: usize| pos2((i as f32 + 0.5) * TAB, 16.0);
         assert_eq!(rig.click_at(tab(0), LEFT), Some(Action::Select(0)));
         assert_eq!(rig.click_at(tab(0), LEFT), Some(Action::Rename(0)));
@@ -1058,7 +1141,7 @@ mod tests {
 
     #[test]
     fn a_question_blocks_everything_else() {
-        let mut rig = Rig::new(2, true, Settings::default());
+        let mut rig = Rig::new(2, Some(Panel::Settings), Settings::default());
         let (title, text) = ("要關閉嗎？".into(), "有程式在執行\n\n1".into());
         rig.question = Some(Question { title, text, yes: "關閉" });
         assert_eq!(rig.click(Id::new(("tab", 1)), LEFT), None);
@@ -1069,7 +1152,7 @@ mod tests {
 
     #[test]
     fn the_menu_runs_a_command_and_then_closes() {
-        let mut rig = Rig::new(1, false, Settings::default());
+        let mut rig = Rig::new(1, None, Settings::default());
         for (name, command) in [
             ("WSL", Command::Open(0)),
             ("PowerShell", Command::Open(1)),
@@ -1088,7 +1171,7 @@ mod tests {
 
     #[test]
     fn the_menu_does_not_offer_what_would_do_nothing() {
-        let mut rig = Rig::new(1, false, Settings::default());
+        let mut rig = Rig::new(1, None, Settings::default());
         (rig.split, rig.folds, rig.reopen) = (false, false, false);
         assert_eq!(rig.choose(CHEVRON, None), None);
         for name in ["重新打開分頁", "收合窗格", "同時輸入"] {
@@ -1101,7 +1184,7 @@ mod tests {
 
     #[test]
     fn a_hint_appears_when_the_pointer_stays_and_goes_away_by_itself() {
-        let mut rig = Rig::new(2, false, Settings::default());
+        let mut rig = Rig::new(2, None, Settings::default());
         let open = |rig: &Rig| rig.bar.hint.as_ref().filter(|hint| hint.open).map(|hint| hint.text.clone());
         let wait = |rig: &mut Rig| {
             assert!(rig.bar.wake().is_some());
@@ -1167,7 +1250,7 @@ mod tests {
 
     #[test]
     fn a_host_is_found_by_typing_and_chosen_with_a_click() {
-        let mut rig = Rig::new(1, false, Settings::default());
+        let mut rig = Rig::new(1, None, Settings::default());
         rig.bar.popup = Some(ALL_HOSTS);
         rig.draw();
         assert_eq!(rig.click(menu_id("web"), LEFT), Some(Action::Connect("web".into())));
@@ -1208,7 +1291,7 @@ mod tests {
         files.answer(answers.recv().unwrap());
         std::fs::remove_dir_all(&folder).unwrap();
         let [sub, file] = [0, 1].map(|i| files.rows[i].path.clone());
-        let mut rig = Rig::new(1, false, Settings::default());
+        let mut rig = Rig::new(1, None, Settings::default());
         rig.files = Some(files);
         // Painting takes long here.
         rig.bar.egui.options_mut(|options| options.input_options.max_double_click_delay = 5.0);
@@ -1240,7 +1323,7 @@ mod tests {
 
     #[test]
     fn a_click_elsewhere_or_on_the_arrow_closes_the_menu() {
-        let mut rig = Rig::new(1, false, Settings::default());
+        let mut rig = Rig::new(1, None, Settings::default());
         for close in [pos2(900.0, 700.0), pos2(TAB + NEW + MORE / 2.0, 16.0)] {
             assert_eq!(rig.choose(CHEVRON, None), None);
             assert_eq!(rig.bar.popup, Some(Popup::Menu));
@@ -1252,7 +1335,7 @@ mod tests {
 
     #[test]
     fn buttons_stay_reachable_with_many_tabs() {
-        let mut rig = Rig::new(40, false, Settings::default());
+        let mut rig = Rig::new(40, None, Settings::default());
         assert_eq!(rig.click(Id::new(("tab", 20)), LEFT), Some(Action::Select(20)), "not closed");
         assert_eq!(rig.choose(ADD, None), Some(Action::Open(SHELLS[0])));
         assert_eq!(rig.choose(CHEVRON, None), None);
@@ -1262,7 +1345,7 @@ mod tests {
     #[test]
     fn each_setting_changes_only_itself() {
         let old = Settings::default();
-        let mut rig = Rig::new(1, true, old.clone());
+        let mut rig = Rig::new(1, Some(Panel::Settings), old.clone());
         for (name, sign, new) in [
             ("文字大小", "−", Settings { cell: 8, ..old.clone() }),
             ("文字大小", "+", Settings { cell: 10, ..old.clone() }),
@@ -1286,7 +1369,7 @@ mod tests {
         assert_eq!(rig.choose("WSL", None), None, "already chosen");
         assert_eq!(rig.choose("關閉窗格", Some("")), Some(Action::Record(Some(4))));
         assert_eq!(rig.choose("贊助開發", None), Some(Action::Sponsor));
-        assert_eq!(rig.choose(CROSS, None), Some(Action::ShowSettings(false)));
+        assert_eq!(rig.choose(CROSS, None), Some(Action::Show(None)));
 
         assert_eq!(rig.choose("", Some("")), None, "opens the list of fonts");
         let font = fonts::families().remove(0);
@@ -1296,9 +1379,96 @@ mod tests {
         assert!(content.all(|&pixel| pixel == 0), "painted over the terminal");
     }
 
+    fn machine(name: &str, power: Power) -> Machine {
+        let size = Size { cpus: 2, memory: 2048, disk: 20 };
+        Machine { name: name.into(), power, size, used: 4.4, drive: String::new(), resized: false }
+    }
+
+    #[test]
+    fn machines_are_only_there_when_the_user_wants_them() {
+        let mut rig = Rig::new(1, Some(Panel::Settings), Settings::default());
+        let on = Settings { vms: true, ..Settings::default() };
+        assert_eq!(rig.choose("虛擬機功能", Some("")), Some(Action::Change(on.clone())));
+        assert!(rig.bar.egui.read_response(button_id("管理虛擬機", None)).is_none());
+        rig.settings = on.clone();
+        rig.vms.machines = Some(vec![machine("dev", Power::On), machine("old", Power::Off)]);
+        rig.draw();
+        assert_eq!(rig.choose("vm.exe 的位置", Some("")), Some(Action::Vm(Order::Program)));
+        assert_eq!(rig.choose("管理虛擬機", None), Some(Action::Show(Some(Panel::Machines))));
+        let dev = Shell::machine("dev");
+        assert_eq!(rig.choose("dev", None), Some(Action::Change(Settings { shell: dev, ..on })));
+        for (name, action) in
+            [("old", Action::Open(Shell::machine("old"))), ("管理虛擬機", Action::Show(Some(Panel::Machines)))]
+        {
+            assert_eq!(rig.choose(CHEVRON, None), None);
+            assert_eq!(rig.click(menu_id(name), LEFT), Some(action));
+        }
+    }
+
+    #[test]
+    fn each_machine_has_its_own_buttons() {
+        let mut rig = Rig::new(1, Some(Panel::Machines), Settings { vms: true, ..Settings::default() });
+        rig.vms.machines = Some(vec![machine("dev", Power::On), machine("old", Power::Off)]);
+        rig.draw();
+        let act = |order| Some(Action::Vm(order));
+        for (name, what, order) in [
+            ("dev", "打開", Order::Open("dev".into())),
+            ("dev", "關機", Order::Stop("dev".into())),
+            ("old", "開機", Order::Start("old".into())),
+            ("old", "調整", Order::Show("old".into())),
+        ] {
+            assert_eq!(rig.click(id(name, what), LEFT), act(order), "{name} {what}");
+        }
+
+        let port = |windows, added| Port { windows, machine: 80, problem: String::new(), added };
+        (rig.vms.shown, rig.vms.ports) = (Some("dev".into()), Some(vec![port(80, false), port(8080, true)]));
+        let size = Size { cpus: 2, memory: 2048, disk: 20 };
+        rig.draw();
+        for (what, sign, size) in [
+            ("dev CPU", "−", Size { cpus: 1, ..size }),
+            ("dev 記憶體", "+", Size { memory: 2560, ..size }),
+            ("dev 硬碟", "+", Size { disk: 25, ..size }),
+        ] {
+            assert_eq!(rig.click(step_id(what, sign), LEFT), act(Order::Think(size)), "{what}");
+        }
+        (0..2).for_each(|_| assert_eq!(rig.draw(), None));
+        assert!(rig.bar.egui.read_response(step_id("dev 硬碟", "−")).is_none(), "a disk can only grow");
+        assert!(rig.bar.egui.read_response(id("dev", "套用")).is_none(), "nothing has changed");
+        rig.vms.size = Some(Size { cpus: 1, ..size });
+        rig.draw();
+        assert_eq!(rig.click(id("dev", "套用"), LEFT), act(Order::Resize));
+        assert_eq!(rig.click(id("dev", "移除 8080"), LEFT), act(Order::RemovePort(8080)));
+        assert!(rig.bar.egui.read_response(id("dev", "移除 80")).is_none(), "it comes and goes with its program");
+        assert_eq!(rig.click(id("", "port"), LEFT), act(Order::Type(Some(Field::Port))));
+        assert_eq!(rig.click(id("dev", "強制關機"), LEFT), act(Order::Cut("dev".into())));
+        assert_eq!(rig.click(id("dev", "刪除"), LEFT), act(Order::Delete("dev".into())));
+
+        rig.vms.work = vec![("dev".into(), "正在關機…".into())];
+        (0..2).for_each(|_| assert_eq!(rig.draw(), None));
+        for what in ["關機", "套用", "刪除"] {
+            assert!(rig.bar.egui.read_response(id("dev", what)).is_none(), "{what}");
+        }
+        assert!(rig.bar.egui.read_response(id("old", "開機")).is_some());
+    }
+
+    #[test]
+    fn a_new_machine_needs_a_name_that_is_free() {
+        let mut rig = Rig::new(1, Some(Panel::Machines), Settings { vms: true, ..Settings::default() });
+        rig.vms.machines = Some(vec![machine("dev", Power::On)]);
+        rig.draw();
+        assert_eq!(rig.click(id("", "新增"), LEFT), Some(Action::Vm(Order::Plan(Some(New::default())))));
+        for (name, right) in [("", false), ("dev", false), ("Dev", false), ("helper", false), ("dev-2", true)] {
+            rig.vms.new = Some(New { name: name.into(), ..New::default() });
+            (0..2).for_each(|_| assert_eq!(rig.draw(), None));
+            assert_eq!(rig.bar.egui.read_response(id("", "建立")).is_some(), right, "{name}");
+        }
+        assert_eq!(rig.click(id("", "建立"), LEFT), Some(Action::Vm(Order::Make)));
+        assert_eq!(rig.click(id("", "取消"), LEFT), Some(Action::Vm(Order::Plan(None))));
+    }
+
     #[test]
     fn an_update_is_installed_and_then_used() {
-        let mut rig = Rig::new(1, true, Settings::default());
+        let mut rig = Rig::new(1, Some(Panel::Settings), Settings::default());
         assert_eq!(rig.choose("檢查更新", None), Some(Action::Update));
         rig.update = update::State::Working("正在檢查…");
         rig.draw();
@@ -1316,7 +1486,7 @@ mod tests {
 
     #[test]
     fn it_paints_only_when_something_looks_different() {
-        let mut rig = Rig::new(1, true, Settings::default());
+        let mut rig = Rig::new(1, Some(Panel::Settings), Settings::default());
         while rig.bar.dirty {
             rig.draw();
         }
@@ -1337,7 +1507,7 @@ mod tests {
     fn shortcuts_can_be_reset() {
         let mut changed = Settings { cell: 12, ..Settings::default() };
         changed.bind(0, Chord::parse("Ctrl+T"));
-        let mut rig = Rig::new(1, true, changed);
+        let mut rig = Rig::new(1, Some(Panel::Settings), changed);
         let reset = Settings { cell: 12, ..Settings::default() };
         assert_eq!(rig.choose("快捷鍵全部改回預設", None), Some(Action::Change(reset)));
     }

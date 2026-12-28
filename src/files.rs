@@ -8,10 +8,10 @@ use std::thread;
 
 use winit::keyboard::{Key, NamedKey};
 
-use crate::session::Message;
+use crate::session::{Message, Session};
 use crate::settings::Settings;
 use crate::shell::{self, Shell, WSL};
-use crate::{App, keys, paths, set_clipboard, type_into};
+use crate::{App, keys, paths, set_clipboard, type_into, vms};
 
 /// Reads the name of a folder from each line, and prints its path, then a letter for the kind and the name of each
 /// thing in it. An empty name ends the list. Windows itself cannot follow the links of Linux. Only links are looked at
@@ -80,9 +80,9 @@ struct Reader {
 }
 
 impl Reader {
-    fn start() -> Option<Self> {
-        let mut child =
-            shell::in_wsl(LIST).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    fn start(shell: Shell) -> Option<Self> {
+        let mut linux = if shell == WSL { shell::in_wsl(LIST) } else { vms::run(shell.name, &["sh", "-c", LIST]) };
+        let mut child = linux.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
         let (ask, answers) = (child.stdin.take()?, BufReader::new(child.stdout.take()?));
         Some(Self { _child: child, ask, answers })
     }
@@ -132,15 +132,15 @@ impl Lister {
     fn start(answer: impl Fn(Listing) + Send + 'static) -> Self {
         let (ask, asked) = channel::<(Shell, String)>();
         thread::spawn(move || {
-            let mut reader = None;
+            let mut readers = HashMap::new();
             for (shell, folder) in asked {
-                let found = if shell == WSL {
-                    reader = reader.or_else(Reader::start);
-                    let found = reader.as_mut().and_then(|reader| reader.list(&folder));
-                    if found.is_none() {
-                        reader = None;
-                    }
-                    found.flatten()
+                let found = if shell.is_linux() {
+                    let reader = readers.remove(shell.name).or_else(|| Reader::start(shell));
+                    let answer = reader.and_then(|mut reader| Some((reader.list(&folder)?, reader)));
+                    answer.and_then(|(found, reader)| {
+                        readers.insert(shell.name, reader);
+                        found
+                    })
                 } else {
                     list(&folder)
                 };
@@ -186,6 +186,12 @@ impl Files {
     pub fn follow(&mut self, shell: Shell, folder: &str) {
         let same = self.of.as_ref().is_some_and(|(before, _)| *before == shell);
         let moved = self.of.as_ref().is_none_or(|(_, before)| before != folder);
+        // The same path is another folder there.
+        if !same && shell.is_linux() && self.of.as_ref().is_some_and(|(before, _)| before.is_linux()) {
+            self.known.clear();
+            self.unfolded.clear();
+            self.rows.clear();
+        }
         self.of = Some((shell, folder.into()));
         if !same || moved && !self.apart {
             self.apart = false;
@@ -257,6 +263,7 @@ impl Files {
                 let folder = if root { path } else { asked };
                 if root {
                     self.root.clone_from(&folder);
+                    self.missing = false;
                 }
                 self.known.insert(folder, entries);
             }
@@ -288,9 +295,12 @@ impl Files {
 /// Show it in the File Explorer of Windows.
 fn reveal(path: String, shell: Shell) {
     thread::spawn(move || {
-        let path = if shell == WSL {
-            let path = shell::in_wsl(&format!("wslpath -w {}", paths::quoted(&path, WSL))).output();
-            path.map(|out| String::from_utf8_lossy(&out.stdout).trim_end().to_string()).unwrap_or_default()
+        let path = if shell.is_linux() {
+            let mut linux = match shell {
+                WSL => shell::in_wsl(&format!("wslpath -w {}", paths::quoted(&path, WSL))),
+                machine => vms::run(machine.name, &["wslpath", "-w", &path]),
+            };
+            linux.output().map(|out| String::from_utf8_lossy(&out.stdout).trim_end().to_string()).unwrap_or_default()
         } else {
             path
         };
@@ -321,7 +331,9 @@ impl App {
 
     /// Show the folder that the focused pane is in now, as it is now.
     pub fn follow_shell(&mut self) {
-        let Some((shell, folder)) = self.focused().map(|s| (s.shell, s.folder())) else { return };
+        // The files of a virtual machine can be read once it is on.
+        let on = |s: &&Session| !s.shell.is_machine() || s.prompted();
+        let Some((shell, folder)) = self.focused().filter(on).map(|s| (s.shell, s.folder())) else { return };
         if let Some(files) = &mut self.files {
             files.follow(shell, &folder);
             self.repaint_bar();
@@ -434,6 +446,39 @@ mod tests {
         rig.files.choose("/no such folder");
         rig.answer();
         assert!(rig.files.missing);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_virtual_machine_has_files_of_its_own_while_it_is_on() {
+        // Instead of vm.exe, one machine is on and is this computer.
+        let (mut rig, folder) = (Rig::new(), folder());
+        let make = format!(
+            r#"echo '#!/bin/sh
+[ "$1 $2 $3" = "--json run dev" ] || exit 1; shift 3; exec "$@"' >{folder}/vm; chmod +x {folder}/vm"#
+        );
+        shell::in_wsl(&make).status().unwrap();
+        vms::use_program(&Settings { vm_program: format!("{folder}/vm"), ..Settings::default() });
+
+        rig.files.follow(WSL, &folder);
+        rig.answer();
+        rig.files.fold(format!("{folder}/b"));
+        rig.answer();
+        assert!(rig.names().contains(&"  one".into()));
+        rig.files.follow(Shell::machine("dev"), &folder);
+        rig.answer();
+        assert_eq!(
+            rig.names(),
+            ["b", "link", "中文 x", "a", "vm", "Z"],
+            "the folder of WSL was unfolded, not this one"
+        );
+        rig.files.follow(Shell::machine("off"), &folder);
+        rig.answer();
+        assert!(rig.files.missing);
+        rig.files.follow(Shell::machine("dev"), &folder);
+        rig.answer();
+        assert!(!rig.files.missing && rig.names().len() == 6);
+        shell::in_wsl(&format!("rm -r {folder}")).status().unwrap();
     }
 
     #[test]

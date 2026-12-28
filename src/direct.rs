@@ -4,7 +4,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::io::{self, ErrorKind, PipeReader, Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::{CommandExt, ExitStatusExt};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -33,19 +33,23 @@ pub struct Direct {
     /// Output that was longer than what was asked for.
     rest: Vec<u8>,
     input: Sender<Vec<u8>>,
+    /// What vm.exe says about the machine. WSL says such things in the pane.
+    pub notices: Option<ChildStderr>,
 }
 
 impl Direct {
-    /// `wsl` starts WSL in the right folder, but does not say yet what to run.
-    pub fn new(mut wsl: Command, size: WindowSize) -> io::Result<Self> {
+    /// `linux` starts a program of Linux in the right folder, but does not say yet which one.
+    pub fn new(mut linux: Command, apart: bool, size: WindowSize) -> io::Result<Self> {
         let (from, to) = io::pipe()?;
         let (rows, columns) = (size.num_lines.to_string(), size.num_cols.to_string());
         let end = format!("\x1b]{:016x};", RandomState::new().hash_one(0));
-        wsl.args(["-e", "bash", "-c", START, "bash", &RELAY.len().to_string(), &rows, &columns, &end[2..18]]);
-        // Without this its own errors are UTF-16.
-        wsl.env("WSL_UTF8", "1");
-        wsl.stdin(Stdio::piped()).stdout(to.try_clone()?).stderr(to).creation_flags(CREATE_NO_WINDOW);
-        let mut child = wsl.spawn()?;
+        linux.args(["bash", "-c", START, "bash", &RELAY.len().to_string(), &rows, &columns, &end[2..18]]);
+        // Without this the errors of WSL are UTF-16.
+        linux.env("WSL_UTF8", "1");
+        linux.stdin(Stdio::piped()).stdout(to.try_clone()?).creation_flags(CREATE_NO_WINDOW);
+        linux.stderr(if apart { Stdio::piped() } else { to.into() });
+        let mut child = linux.spawn()?;
+        let notices = child.stderr.take();
         let mut stdin = child.stdin.take().unwrap();
         let (input, frames) = mpsc::channel::<Vec<u8>>();
         thread::spawn(move || {
@@ -54,7 +58,8 @@ impl Direct {
         });
         // Replaced by `register`.
         let (_, output) = mpsc::channel();
-        Ok(Self { child: Some(child), end, code: Arc::default(), from: Some(from), output, rest: Vec::new(), input })
+        let (code, from, rest) = (Arc::default(), Some(from), Vec::new());
+        Ok(Self { child: Some(child), end, code, from, output, rest, input, notices })
     }
 
     pub fn register(&mut self, poller: &Arc<Poller>) {

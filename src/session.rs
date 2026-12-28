@@ -24,6 +24,7 @@ use crate::selection::{Kind, Selection};
 use crate::settings::Settings;
 use crate::shell::{Report, Shell, State};
 use crate::update;
+use crate::vms::{self, New, Notice};
 
 /// What the window hears from other threads.
 pub enum Message {
@@ -34,6 +35,9 @@ pub enum Message {
     /// It is time to look for a newer version.
     Due,
     Update(update::State),
+    /// What vm.exe says about the machine of a session.
+    Notice(usize, Notice),
+    Vms(vms::Answer),
 }
 
 pub struct Proxy {
@@ -73,6 +77,8 @@ pub struct Session {
     pub view: View,
     pub title: String,
     pub exited: bool,
+    /// How its program ended.
+    pub code: String,
     pub opened: Instant,
     /// Whether it has shown anything yet.
     pub started: bool,
@@ -83,6 +89,10 @@ pub struct Session {
     pub unseen: Option<State>,
     /// Typed for the user at the first prompt.
     pub first: Option<String>,
+    /// Why its virtual machine cannot be used.
+    pub problem: Option<String>,
+    /// The drive that its virtual machine is for Windows, or nothing.
+    pub drive: String,
     /// Lock this before `history`.
     pub term: Arc<FairMutex<Term<Proxy>>>,
     pub history: Arc<Mutex<History>>,
@@ -95,6 +105,7 @@ impl Session {
         id: usize,
         shell: Shell,
         folder: &str,
+        new: Option<&New>,
         size: WindowSize,
         settings: &Settings,
         app: EventLoopProxy<Message>,
@@ -104,7 +115,11 @@ impl Session {
         let proxy = || Proxy { id, app: app.clone(), said: said.clone() };
         let term = Arc::new(FairMutex::new(Term::new(config(settings), &grid(size), proxy())));
         let history = Arc::new(Mutex::new(History::new(size.num_cols as usize, settings.scrollback)));
-        let pty = Inner::open(shell, folder, size)?;
+        let mut pty = Inner::open(shell, folder, new, size)?;
+        if let Some(from) = pty.notices() {
+            let app = app.clone();
+            vms::listen(from, move |notice| drop(app.send_event(Message::Notice(id, notice))));
+        }
         let pty = Pty::new(pty, report.clone(), term.clone(), history.clone());
         let events = EventLoop::new(term.clone(), proxy(), pty, true, false)?;
         let pty = events.channel();
@@ -117,12 +132,15 @@ impl Session {
             view: View::default(),
             title: shell.name.into(),
             exited: false,
+            code: String::new(),
             opened: Instant::now(),
             started: false,
             report,
             state: None,
             unseen: None,
             first: None,
+            problem: None,
+            drive: String::new(),
             term,
             history,
             pty,
@@ -138,6 +156,14 @@ impl Session {
         let bytes = bytes.into();
         if !bytes.is_empty() {
             let _ = self.pty.send(Msg::Input(bytes));
+        }
+    }
+
+    /// Say in the pane why it has ended.
+    pub fn show_end(&mut self) {
+        if self.exited {
+            let code = format!("程式已結束（結束碼 {}）", self.code);
+            self.view.note = Some(self.problem.clone().unwrap_or(code) + "，按任意鍵關閉這個窗格");
         }
     }
 

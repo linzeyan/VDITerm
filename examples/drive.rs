@@ -7,7 +7,8 @@
 //! what it leaves behind. "soak-60" does a bit of everything again and again for 60 minutes.
 //! The commands "copying", "two-windows", "panes", "folding", "closing", "files", "saving" and "updating" check what they
 //! do, and fail if it is wrong. "copying" replaces what the user has in the clipboard. "updating" needs a VDITerm.exe that was built to look
-//! for releases at `RELEASES`. All of these can run at the same time, each with a VDITerm.exe in a folder of its own.
+//! for releases at `RELEASES`. "machines" makes a virtual machine with the vm.exe next to VDITerm.exe, in a folder of its
+//! own, and deletes it. All of these can run at the same time, each with a VDITerm.exe in a folder of its own.
 //!
 //! "app" is VDITerm alone; "all" adds the Windows console host and wsl.exe it started.
 //! It changes the settings and tabs, so use a copy of VDITerm.exe in its own folder, without settings.txt.
@@ -1487,6 +1488,137 @@ mod windows {
         checks.finish();
     }
 
+    fn machines(program: &str, shots: &str) {
+        let checks = Checks::default();
+        // The end-to-end test of vm leaves the image of Ubuntu there.
+        let home = std::env::temp_dir().join("vm-e2e");
+        std::fs::create_dir_all(&home).expect("a folder for the machine");
+        unsafe { ["LOCALAPPDATA", "USERPROFILE"].iter().for_each(|name| std::env::set_var(name, &home)) };
+        let vm = |args: &[&str]| {
+            let out =
+                Command::new(Path::new(program).with_file_name("vm.exe")).args(args).output().expect("run vm.exe");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let list = || vm(&["--json", "ls"]);
+        // Clicks below count on an empty list; "e2e" is what a part of the test of vm leaves.
+        ["drive", "e2e"].iter().for_each(|name| drop(vm(&["rm", name, "--yes"])));
+
+        let (mut child, _, hwnd, _) = start(program);
+        let wait = |ms| sleep(Duration::from_millis(ms));
+        let shot = |hwnd, name: &str| {
+            wait(400);
+            screenshot(hwnd, &format!("{shots}/{name}.ppm"));
+        };
+        let mut area: RECT = unsafe { zeroed() };
+        unsafe { GetClientRect(hwnd, &mut area) };
+        let right = area.right as isize;
+        let settings =
+            || std::fs::read_to_string(Path::new(program).with_file_name("settings.txt")).unwrap_or_default();
+        let read =
+            |name: &str| std::fs::read_to_string(format!("{shots}/{name}")).unwrap_or_default().trim().to_string();
+        // A machine takes longer to start than a shell.
+        let slowly = |happened: &dyn Fn() -> bool| (0..8).any(|_| until(happened));
+        let open = |line: &&str| line.starts_with("pane\tVM drive\t") && line.contains("\t/");
+        let panes = |count: usize| slowly(&|| saved_tabs(program).lines().filter(open).count() == count);
+        focus(hwnd);
+
+        click(hwnd, 220 + 55, 16);
+        shot(hwnd, "menu-without-machines");
+        key(hwnd, '\x1b');
+        chord(hwnd, &[VK_CONTROL], ',');
+        post(hwnd, WM_MOUSEMOVE, 0, right - 180, 400);
+        (0..7).for_each(|_| wheel(hwnd, -1));
+        shot(hwnd, "settings");
+        click(hwnd, right - 180, 290);
+        checks.soon("the machines can be turned on", || settings().contains("vms=true"));
+        shot(hwnd, "settings-with-machines");
+        key(hwnd, '\x1b');
+
+        click(hwnd, 220 + 55, 16);
+        shot(hwnd, "menu");
+        click(hwnd, 220 + 120, 38 + 4 + 32 * 3 + 16);
+        shot(hwnd, "no-machines");
+        click(hwnd, right - 180, 126);
+        "drive".chars().for_each(|c| key(hwnd, c));
+        shot(hwnd, "new-machine");
+        key(hwnd, '\n');
+        wait(1500);
+        shot(hwnd, "starting");
+        let made = panes(1);
+        checks.check("a new machine has a shell", made);
+        shot(hwnd, "started");
+        if !made {
+            println!("{}", list());
+            vm(&["rm", "drive", "--yes"]);
+            let _ = child.kill();
+            return checks.finish();
+        }
+        line(hwnd, &format!("uname -n >{}/host; cd /etc", in_wsl(shots)));
+        checks.soon("which is in the machine", || read("host") == "drive");
+        until(|| saved_tabs(program).contains("/etc"));
+        chord(hwnd, &[VK_MENU], 'd');
+        checks
+            .check("a second pane is in the same folder", panes(2) && saved_tabs(program).matches("/etc").count() == 2);
+        chord(hwnd, &[VK_CONTROL, VK_SHIFT], 'e');
+        wait(1500);
+        shot(hwnd, "files-of-the-machine");
+        chord(hwnd, &[VK_CONTROL, VK_SHIFT], 'e');
+
+        line(hwnd, "python3 -m http.server 18080 >/dev/null 2>&1 &");
+        wait(3000);
+        // The first machine: what to do with it, the CPUs, its first port, and to add one.
+        let (stop, more, less_cpus) = ((right - 180, 162), (right - 80, 162), (right - 235, 206));
+        click(hwnd, more.0, more.1);
+        wait(600);
+        shot(hwnd, "details");
+        click(hwnd, right - 200, 384);
+        "18081:18080".chars().for_each(|c| key(hwnd, c));
+        shot(hwnd, "new-port");
+        key(hwnd, '\n');
+        checks.soon("another port leads to the program", || std::net::TcpStream::connect("127.0.0.1:18081").is_ok());
+        click(hwnd, less_cpus.0, less_cpus.1);
+        shot(hwnd, "other-size");
+        click(hwnd, right - 180, 346);
+        checks.soon("the machine has another size later", || {
+            let list = list();
+            list.contains(r#""cpus":1"#) && list.contains(r#""resized":true"#)
+        });
+        wait(600);
+        shot(hwnd, "resized");
+        line(hwnd, "sleep 100");
+        wait(300);
+        click(hwnd, stop.0, stop.1);
+        shot(hwnd, "asks-before-it-stops");
+        key(hwnd, '\n');
+        shot(hwnd, "stopping");
+        checks.check("the machine can be switched off", slowly(&|| list().contains("stopped")));
+        wait(600);
+        shot(hwnd, "stopped");
+
+        // As if the computer was switched off.
+        let _ = child.kill();
+        let _ = child.wait();
+        let (child, _, hwnd, _) = start(program);
+        focus(hwnd);
+        line(hwnd, &format!("echo $PWD $(nproc) >{}/restored", in_wsl(shots)));
+        checks.check("a tab in a machine comes back, and starts it", slowly(&|| read("restored") == "/etc 1"));
+        click(hwnd, 440 + 55, 16);
+        shot(hwnd, "menu-with-a-machine");
+        click(hwnd, 440 + 120, 38 + 4 + 32 * 4 + 16);
+        wait(300);
+        click(hwnd, more.0, more.1);
+        wait(600);
+        shot(hwnd, "again");
+        click(hwnd, right - 106, 428);
+        shot(hwnd, "asks-before-it-deletes");
+        key(hwnd, '\n');
+        checks.check("a machine can be deleted", slowly(&|| list() == "[]"));
+        shot(hwnd, "deleted");
+        vm(&["rm", "drive", "--yes"]);
+        close(child, hwnd);
+        checks.finish();
+    }
+
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain([0]).collect()
     }
@@ -1536,6 +1668,7 @@ mod windows {
             "files" => Some(files as _),
             "saving" => Some(saving as _),
             "updating" => Some(updating as _),
+            "machines" => Some(machines as _),
             _ => None,
         };
         if let Some(group) = group {

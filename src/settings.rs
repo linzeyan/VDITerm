@@ -52,6 +52,10 @@ pub struct Settings {
     pub ask: bool,
     /// Whether newer versions are installed without asking.
     pub update: bool,
+    /// Whether virtual machines are in the menu.
+    pub vms: bool,
+    /// Where vm.exe is. Empty until the user chooses one.
+    pub vm_program: String,
     /// The keys for each of `SHORTCUTS`.
     pub keys: Vec<Option<Chord>>,
 }
@@ -73,6 +77,8 @@ impl Default for Settings {
             scrollback: 100_000,
             ask: true,
             update: true,
+            vms: false,
+            vm_program: String::new(),
             keys,
         }
     }
@@ -103,13 +109,13 @@ impl Settings {
 
     fn text(&self) -> String {
         let Self { cell, line_height, letter_spacing, padding, cursor, files, files_width, .. } = self;
-        let Self { shell, theme, font, scrollback, ask, update, .. } = self;
-        let (shell, theme) = (shell.name, theme.name);
+        let Self { shell, theme, font, scrollback, ask, update, vms, vm_program, .. } = self;
+        let (shell, theme) = (shell.saved(), theme.name);
         let cursor = CURSORS.iter().find(|(_, shape)| shape == cursor).map_or("", |(name, _)| name);
         let mut text = format!("cell={cell}\nline_height={line_height}\nletter_spacing={letter_spacing}\n");
         text += &format!("padding={padding}\ncursor={cursor}\nfiles={files}\nfiles_width={files_width}\n");
         text += &format!("shell={shell}\ncolors={theme}\nfont={font}\nscrollback={scrollback}\n");
-        text += &format!("ask={ask}\nupdate={update}\n");
+        text += &format!("ask={ask}\nupdate={update}\nvms={vms}\nvm_program={vm_program}\n");
         for ((_, name, default), keys) in SHORTCUTS.iter().zip(&self.keys) {
             let keys = keys.map_or(String::new(), |keys| keys.to_string());
             if keys != *default {
@@ -137,9 +143,11 @@ impl Settings {
                 "files" => settings.files = value == "true",
                 "ask" => settings.ask = value != "false",
                 "update" => settings.update = value != "false",
+                "vms" => settings.vms = value == "true",
+                "vm_program" => settings.vm_program = value.into(),
                 "files_width" => settings.files_width = within(FILES, settings.files_width),
                 "letter_spacing" => settings.letter_spacing = within(LETTER_SPACING, settings.letter_spacing),
-                "shell" => settings.shell = SHELLS.into_iter().find(|s| s.name == value).unwrap_or(settings.shell),
+                "shell" => settings.shell = Shell::from_saved(value).unwrap_or(settings.shell),
                 "colors" => settings.theme = THEMES.iter().find(|t| t.name == value).unwrap_or(settings.theme),
                 "font" => settings.font = value.into(),
                 "scrollback" => {
@@ -155,7 +163,15 @@ impl Settings {
                 }
             }
         }
+        settings.hide_machines();
         settings
+    }
+
+    /// Use another shell if the default one is a virtual machine and those are off.
+    pub fn hide_machines(&mut self) {
+        if self.shell.is_machine() && !self.vms {
+            self.shell = SHELLS[0];
+        }
     }
 }
 
@@ -225,6 +241,11 @@ mod tests {
             settings.bind(row("左右分割"), Chord::parse("Alt+Shift+D"));
             settings.bind(row("上下分割"), Chord::parse("Alt+D"));
             assert_eq!(Settings::parse(&settings.text()), settings);
+            (settings.vms, settings.shell) = (true, Shell::machine("dev"));
+            settings.vm_program = r"D:\我的 程式\vm.exe".into();
+            assert_eq!(Settings::parse(&settings.text()), settings);
+            settings.vms = false;
+            assert_eq!(Settings::parse(&settings.text()).shell, SHELLS[0], "it is not to be seen");
         }
     }
 

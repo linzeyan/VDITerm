@@ -15,6 +15,7 @@ for what in "$@"; do
   mkdir -p "$WINDOWS" && mkdir "$own" || exit
   cp "$built/VDITerm.exe" "$built/examples/drive.exe" "$own"
   limit=170
+  [[ $what == machines ]] && limit=400 && cp ../vm/build/vm.exe "$own"
   [[ $what == soak-* ]] && limit=$((${what#soak-} * 60 + 170))
   (cd "$own" && timeout $limit ./drive.exe "$(wslpath -w "$own/VDITerm.exe")" "$(wslpath -w "$own")" "$what" >"$logs/$i.log" 2>&1; echo "exit $?" >>"$logs/$i.log") &
 done

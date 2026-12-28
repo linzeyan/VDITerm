@@ -26,6 +26,7 @@ mod shortcuts;
 #[cfg(all(test, target_os = "linux"))]
 mod stress;
 mod update;
+mod vms;
 
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -43,7 +44,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, ResizeDirection, UserAttentionType, Window, WindowId};
 
-use bar::{Action, Bar, Label, Popup, Question, Shown};
+use bar::{Action, Bar, Label, Panel, Popup, Question, Shown};
 use files::Files;
 use find::{Pattern, Step};
 use history::Rows;
@@ -54,8 +55,9 @@ use screen::Screen;
 use selection::Kind;
 use session::{Message, Session};
 use settings::{CELL, FILES, Settings};
-use shell::{SHELLS, Shell, State};
+use shell::{SHELLS, Shell, State, WSL};
 use shortcuts::{Chord, Command};
+use vms::{New, Vms};
 
 const FRAME: Duration = Duration::from_millis(16);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -106,8 +108,14 @@ enum Drag {
 /// What happens when the user agrees.
 enum Then {
     Close(Vec<usize>),
-    Quit { restart: bool },
+    Quit {
+        restart: bool,
+    },
     Paste(String),
+    /// Switch off this virtual machine, cut its power, or delete it.
+    Stop(String),
+    Cut(String),
+    Delete(String),
 }
 
 struct App {
@@ -135,7 +143,9 @@ struct App {
     /// Where the tabs are kept for the next time, unless another window does that.
     store: Option<Store>,
     settings: Settings,
-    settings_open: bool,
+    /// What is open at the right of the window.
+    panel: Option<Panel>,
+    vms: Vms,
     /// The shortcut that gets the next keys pressed.
     recording: Option<usize>,
     next_id: usize,
@@ -181,7 +191,8 @@ impl App {
             restart: false,
             store: Store::open(),
             settings,
-            settings_open: false,
+            panel: None,
+            vms: Vms::default(),
             recording: None,
             next_id: 0,
             modifiers: ModifiersState::empty(),
@@ -208,10 +219,10 @@ impl App {
         self.gui.as_ref().map_or(1.0, |gui| gui.window.scale_factor())
     }
 
-    /// The window below the tab strip, between the files and the settings.
+    /// The window below the tab strip, between the files and the panel.
     fn content(&self) -> Area {
         let top = Bar::height(self.scale());
-        let side = if self.settings_open { Bar::panel_width(self.scale()) } else { 0 };
+        let side = if self.panel.is_some() { Bar::panel_width(self.scale()) } else { 0 };
         let wanted = (self.settings.files_width as f64 * self.scale()) as usize;
         let x = if self.files.is_some() { wanted.min(self.size.0 / 2) } else { 0 };
         Area { x, y: top, w: self.size.0.saturating_sub(x + side), h: self.size.1.saturating_sub(top) }
@@ -266,9 +277,13 @@ impl App {
         self.sessions.iter_mut().find(|s| s.id == id)
     }
 
-    fn spawn(&mut self, shell: Shell, folder: &str, size: WindowSize) -> Option<usize> {
-        match Session::spawn(self.next_id, shell, folder, size, &self.settings, self.proxy.clone()) {
-            Ok(session) => self.sessions.push(session),
+    fn spawn(&mut self, shell: Shell, folder: &str, new: Option<&New>, size: WindowSize) -> Option<usize> {
+        let (shell, folder) = if self.usable(shell) { (shell, folder) } else { (WSL, "") };
+        match Session::spawn(self.next_id, shell, folder, new, size, &self.settings, self.proxy.clone()) {
+            Ok(mut session) => {
+                session.drive = self.vms.find(shell.name).map_or(String::new(), |machine| machine.drive.clone());
+                self.sessions.push(session);
+            }
             Err(e) => {
                 alert(&format!("無法啟動 {}：{e}", shell.name));
                 return None;
@@ -279,8 +294,13 @@ impl App {
     }
 
     fn open(&mut self, shell: Shell, folder: &str) -> Option<&mut Session> {
+        self.open_new(shell, folder, None)
+    }
+
+    /// `new` is for a virtual machine that has to be made first.
+    fn open_new(&mut self, shell: Shell, folder: &str, new: Option<&New>) -> Option<&mut Session> {
         let size = self.grid(self.parts(self.content(), true)[1]);
-        let id = self.spawn(shell, folder, size)?;
+        let id = self.spawn(shell, folder, new, size)?;
         self.tabs.push(Tab { tree: Tree::Pane(id), focus: id, name: String::new() });
         self.select(self.tabs.len() - 1);
         self.focused_mut()
@@ -305,7 +325,7 @@ impl App {
             for &(id, frame) in &areas {
                 let (shell, folder) = &saved.panes[id];
                 let size = self.grid(self.parts(frame, areas.len() == 1)[1]);
-                if self.spawn(*shell, folder, size).is_none() {
+                if self.spawn(*shell, folder, None, size).is_none() {
                     self.sessions.retain(|s| s.id < first);
                     return false;
                 }
@@ -354,7 +374,7 @@ impl App {
         if size.num_cols < SMALLEST_PANE.0 || size.num_lines < SMALLEST_PANE.1 {
             return;
         }
-        if let Some(new) = self.spawn(shell, &folder, size) {
+        if let Some(new) = self.spawn(shell, &folder, None, size) {
             self.tabs[self.active].tree.split(id, new, beside);
             self.layout();
             self.focus(new);
@@ -369,7 +389,7 @@ impl App {
             && self.tabs[self.active].tree.ids().len() == 1
         {
             let (id, shell, folder, size) = (session.id, session.shell, session.folder(), session.size);
-            let Some(new) = self.spawn(shell, &folder, size) else { return true };
+            let Some(new) = self.spawn(shell, &folder, None, size) else { return true };
             self.tabs[self.active].tree.split(id, new, true);
         }
         let Some(tab) = self.tabs.get_mut(self.active) else { return false };
@@ -479,18 +499,26 @@ impl App {
         self.repaint();
     }
 
-    fn show_settings(&mut self, open: bool) {
-        self.settings_open = open;
-        self.recording = None;
+    fn show_panel(&mut self, panel: Option<Panel>) {
+        self.panel = panel;
+        (self.recording, self.vms.typing) = (None, None);
+        if panel.is_some() {
+            self.read_vms();
+        }
         self.layout();
     }
 
-    fn change(&mut self, settings: Settings) {
+    fn change(&mut self, mut settings: Settings) {
+        settings.hide_machines();
         if (settings.scrollback, settings.cursor) != (self.settings.scrollback, self.settings.cursor) {
             self.sessions.iter().for_each(|s| s.apply(&settings));
         }
         let updates = settings.update && !self.settings.update;
+        let vms = (settings.vms, &settings.vm_program) != (self.settings.vms, &self.settings.vm_program);
         self.settings = settings;
+        if vms {
+            self.vms_changed();
+        }
         if updates {
             self.update();
         }
@@ -587,7 +615,8 @@ impl App {
                 maximized: gui.window.is_maximized(),
                 settings: &self.settings,
                 font: &gui.screen.family,
-                panel: self.settings_open,
+                panel: self.panel,
+                vms: &self.vms,
                 recording: self.recording,
                 hosts: self.hosts.as_deref(),
                 files: self.files.as_ref().map(|files| (files, content.x as f32 / scale as f32)),
@@ -672,7 +701,12 @@ impl App {
     }
 
     fn paint(&mut self, event_loop: &ActiveEventLoop) {
+        let menu = |app: &Self| app.gui.as_ref().is_some_and(|gui| gui.bar.popup == Some(Popup::Menu));
+        let before = menu(self);
         let action = self.draw();
+        if !before && menu(self) {
+            self.read_vms();
+        }
         if let Some(gui) = self.gui.as_mut().filter(|gui| !gui.has_icon) {
             gui.has_icon = true;
             show_icon(&gui.window);
@@ -703,7 +737,8 @@ impl App {
             Some(Action::Connect(host)) => self.connect(&host),
             Some(Action::File(what)) => self.on_files(what),
             Some(Action::Open(shell)) => drop(self.open(shell, "")),
-            Some(Action::ShowSettings(open)) => self.show_settings(open),
+            Some(Action::Show(panel)) => self.show_panel(panel),
+            Some(Action::Vm(order)) => self.on_vms(event_loop, order),
             Some(Action::Update) => self.update(),
             Some(Action::Restart) => self.quit(event_loop, true),
             Some(Action::Sponsor) => links::open("https://linzeyan.github.io/zh-tw/support/"),
@@ -753,7 +788,8 @@ impl App {
         if let Some(Popup::Hosts { filter, .. }) = popup {
             return Some(filter);
         }
-        self.name.as_mut().or(self.files.as_mut().and_then(|files| files.typing.as_mut()))
+        let files = self.files.as_mut().and_then(|files| files.typing.as_mut());
+        self.name.as_mut().or(files).or_else(|| self.vms.field())
     }
 
     fn copy(&mut self) {
@@ -780,8 +816,9 @@ impl App {
             return self.search(|find| find.push_str(line), Step::Stay);
         }
         let lines: Vec<_> = text.trim_end().lines().collect();
-        let asks =
-            |s: &mut Session| !s.mode().contains(TermMode::BRACKETED_PASTE) && paths::pasted(&text, s.shell).is_none();
+        let asks = |s: &mut Session| {
+            !s.mode().contains(TermMode::BRACKETED_PASTE) && paths::pasted(&text, s.shell, &s.drive).is_none()
+        };
         if lines.len() < 2 || !self.receivers().any(asks) {
             return self.paste_now(&text);
         }
@@ -797,13 +834,13 @@ impl App {
     }
 
     fn paste_now(&mut self, text: &str) {
-        self.send(|s| keys::paste(&paths::pasted(text, s.shell).unwrap_or(text.into()), s.mode()));
+        self.send(|s| keys::paste(&paths::pasted(text, s.shell, &s.drive).unwrap_or(text.into()), s.mode()));
     }
 
     /// Type the paths of files that Windows gave to the window.
     fn type_files(&mut self, files: &[PathBuf]) {
         self.send(|s| {
-            let paths = files.iter().map(|path| paths::typed(&path.to_string_lossy(), s.shell) + " ");
+            let paths = files.iter().map(|path| paths::typed(&path.to_string_lossy(), s.shell, &s.drive) + " ");
             keys::paste(&paths.collect::<String>(), s.mode())
         });
     }
@@ -890,6 +927,9 @@ impl App {
             files.key(&event.logical_key, commanding);
             return self.repaint_bar();
         }
+        if let Some(field) = self.vms.typing {
+            return self.vms_key(event_loop, field, &event.logical_key, commanding);
+        }
         let Some((id, exited)) = self.focused().map(|s| (s.id, s.exited)) else { return };
         if exited {
             return self.close_all(event_loop, &[id]);
@@ -897,8 +937,8 @@ impl App {
         if command.is_some_and(|command| self.run(event_loop, command)) {
             return;
         }
-        if event.logical_key == Key::Named(NamedKey::Escape) && self.settings_open && self.search.is_none() {
-            return self.show_settings(false);
+        if event.logical_key == Key::Named(NamedKey::Escape) && self.panel.is_some() && self.search.is_none() {
+            return self.show_panel(None);
         }
         let (ctrl, shift, alt) = (self.modifiers.control_key(), self.modifiers.shift_key(), self.modifiers.alt_key());
         if self.search.is_some() {
@@ -952,7 +992,9 @@ impl App {
                 self.focused_mut().into_iter().for_each(Session::clear);
                 self.dirty = true;
             }
-            Command::Settings => self.show_settings(!self.settings_open),
+            Command::Settings => {
+                self.show_panel((self.panel != Some(Panel::Settings)).then_some(Panel::Settings));
+            }
             Command::Hosts => self.show_hosts(),
             Command::Files => self.show_files(self.files.is_none()),
             Command::Reopen => self.reopen(),
@@ -1194,6 +1236,7 @@ impl App {
         if down && !self.on_bar() {
             self.finish_name();
             self.files.iter_mut().for_each(|files| files.typing = None);
+            self.vms.typing = None;
             self.repaint_bar();
         }
         if down && button == MouseButton::Left && self.asking.is_none() && self.grab() {
@@ -1275,7 +1318,7 @@ impl App {
                 if let Some(popup) = &mut gui.bar.popup {
                     popup.mark(-up.signum() as isize, bar::matches(hosts, popup));
                     gui.bar.dirty = true;
-                } else if files || self.settings_open {
+                } else if files || self.panel.is_some() {
                     gui.bar.scroll(-up, files);
                 }
                 self.dirty = true;
@@ -1327,6 +1370,7 @@ impl App {
         let (yes, later) = match then {
             Then::Quit { restart: true } => ("重新啟動", "會恢復分頁和窗格，但程式要重新執行。"),
             Then::Quit { .. } => ("關閉", "下次打開會恢復分頁和窗格，但程式要重新執行。"),
+            Then::Stop(_) => ("關機", ""),
             _ => ("關閉", ""),
         };
         let text = format!("有 {running} 個程式還在執行，{yes}後會中斷。\n{later}");
@@ -1363,6 +1407,9 @@ impl App {
             }
             Then::Close(panes) => self.close_all(event_loop, &panes),
             Then::Paste(text) => self.paste_now(&text),
+            Then::Stop(name) => self.stop_machine(&name, false),
+            Then::Cut(name) => self.stop_machine(&name, true),
+            Then::Delete(name) => self.delete_machine(&name),
         }
     }
 
@@ -1464,8 +1511,8 @@ impl App {
             Event::ChildExit(status) if status.success() || session.prompted() => self.close_all(event_loop, &[id]),
             Event::ChildExit(status) => {
                 (session.exited, session.started) = (true, true);
-                let code = status.code().map_or(status.to_string(), |code| code.to_string());
-                session.view.note = Some(format!("程式已結束（結束碼 {code}），按任意鍵關閉這個窗格"));
+                session.code = status.code().map_or(status.to_string(), |code| code.to_string());
+                session.show_end();
                 session.title = format!("已結束：{}", session.title);
                 self.dirty = true;
                 self.repaint_bar();
@@ -1509,6 +1556,8 @@ impl ApplicationHandler<Message> for App {
         self.resize();
         self.start_files();
         self.start_updates();
+        vms::use_program(&self.settings);
+        self.read_vms();
         if !self.restore() {
             self.open(self.settings.shell, "");
         }
@@ -1534,6 +1583,8 @@ impl ApplicationHandler<Message> for App {
                 self.hosts = Some(names);
                 self.repaint_bar();
             }
+            Message::Notice(id, notice) => self.hear_notice(id, notice),
+            Message::Vms(answer) => self.hear_vms(answer),
             Message::Due if self.settings.update => self.update(),
             Message::Due => {}
             Message::Update(state) => {
@@ -1567,6 +1618,11 @@ impl ApplicationHandler<Message> for App {
                 self.report_focus(focused);
                 if focused {
                     self.follow_shell();
+                    // The user may have copied a path of the drive that the machine is for Windows.
+                    let drive = self.focused().is_some_and(|s| s.shell.is_machine() && s.drive.is_empty());
+                    if drive || self.panel == Some(Panel::Machines) {
+                        self.read_vms();
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {

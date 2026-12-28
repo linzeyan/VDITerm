@@ -13,6 +13,7 @@ use crate::direct::Direct;
 use crate::emoji;
 use crate::history::History;
 use crate::shell::{Report, Shell};
+use crate::vms::New;
 
 /// How much output the terminal gets before the history takes rows from it. In so little the terminal does not need
 /// more rows than it has, and uses those that are still in the processor's cache.
@@ -29,18 +30,33 @@ pub enum Inner {
 }
 
 impl Inner {
-    pub fn open(shell: Shell, folder: &str, size: WindowSize) -> io::Result<Self> {
+    /// `new` is for a virtual machine that has to be made first.
+    pub fn open(shell: Shell, folder: &str, new: Option<&New>, size: WindowSize) -> io::Result<Self> {
+        #[cfg(windows)]
+        if shell.is_machine() {
+            return Direct::new(crate::vms::shell(shell.name, folder, new), true, size).map(Self::Direct);
+        }
         #[cfg(windows)]
         if shell == crate::shell::WSL {
             let start = shell.start(folder);
             let mut wsl = std::process::Command::new(shell.program);
-            wsl.args(start.args).envs(start.env);
+            wsl.args(start.args).arg("-e").envs(start.env);
             if let Some(folder) = start.folder {
                 wsl.current_dir(folder);
             }
-            return Direct::new(wsl, size).map(Self::Direct);
+            return Direct::new(wsl, false, size).map(Self::Direct);
         }
+        let _ = new;
         tty::new(&shell.options(folder), size, 0).map(Self::Console)
+    }
+
+    /// What there is to read about a virtual machine, one notice on each line.
+    pub fn notices(&mut self) -> Option<std::process::ChildStderr> {
+        match self {
+            Self::Console(_) => None,
+            #[cfg(windows)]
+            Self::Direct(pty) => pty.notices.take(),
+        }
     }
 }
 
@@ -308,7 +324,7 @@ mod tests {
 
     #[test]
     fn powershell_tells_its_folder_and_when_it_is_busy() {
-        let rig = Rig::new(Inner::open(SHELLS[1], "C:\\Windows", SIZE).unwrap());
+        let rig = Rig::new(Inner::open(SHELLS[1], "C:\\Windows", None, SIZE).unwrap());
         rig.wait_for("C:\\Windows", false);
         rig.line("cd C:\\Users; sleep 1");
         rig.wait_for("C:\\Windows", true);
@@ -320,7 +336,7 @@ mod tests {
         use super::*;
 
         fn direct(folder: &str) -> Rig {
-            Rig::new(Inner::open(SHELLS[0], folder, SIZE).unwrap())
+            Rig::new(Inner::open(SHELLS[0], folder, None, SIZE).unwrap())
         }
 
         /// What a script prints in WSL, outside of the terminal.
@@ -418,7 +434,7 @@ mod tests {
                 fn NtSuspendProcess(process: std::os::windows::io::RawHandle) -> i32;
                 fn NtResumeProcess(process: std::os::windows::io::RawHandle) -> i32;
             }
-            let Inner::Direct(pty) = Inner::open(SHELLS[0], "/tmp", SIZE).unwrap() else { unreachable!() };
+            let Inner::Direct(pty) = Inner::open(SHELLS[0], "/tmp", None, SIZE).unwrap() else { unreachable!() };
             let wsl = pty.handle();
             let rig = Rig::new(Inner::Direct(pty));
             rig.wait_for("/tmp", false);

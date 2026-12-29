@@ -1924,7 +1924,13 @@ mod windows {
         checks
             .check("a second pane is in the same folder", panes(2) && saved_tabs(program).matches("/etc").count() == 2);
         chord(hwnd, &[VK_CONTROL, VK_SHIFT], 'e');
-        wait(1500);
+        // Where the sixth to the ninth name are: what is said about an empty folder is above.
+        checks.soon("its files are listed", || {
+            let (w, h, pixels) = pixels(hwnd);
+            let line = |y: isize| (y * h as isize / area.bottom as isize) as usize * w as usize * 4;
+            let width = w as usize * 4;
+            pixels[line(200)..line(290)].chunks(width).any(|row| row[..width / 8].chunks(4).any(|p| p[0] > 128))
+        });
         shot(hwnd, "files-of-the-machine");
         chord(hwnd, &[VK_CONTROL, VK_SHIFT], 'e');
 

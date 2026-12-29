@@ -13,15 +13,16 @@ use crate::settings::Settings;
 use crate::shell::{self, Shell, WSL};
 use crate::{App, keys, paths, set_clipboard, type_into, vms};
 
-/// Reads the name of a folder from each line, and prints its path, then a letter for the kind and the name of each
-/// thing in it. An empty name ends the list. Windows itself cannot follow the links of Linux. Only links are looked at
-/// one by one, because that takes more than a millisecond each on the disks of Windows.
+/// Reads the name of a folder from each line, and prints its path, then a letter for the kind, `./` and the name of
+/// each thing in it. An empty name ends the list. Windows itself cannot follow the links of Linux. Only links are
+/// looked at one by one, because that takes more than a millisecond each on the disks of Windows.
 const LIST: &str = r#"
 while IFS= read -r d; do
   case $d in '' | '~' | '~/'*) d=$HOME${d#\~} ;; esac
   if cd -- "$d" 2>/dev/null; then
     printf '%s\0' "$PWD"
-    find . -mindepth 1 -maxdepth 1 \( -type l -printf '%Y%f\0' -o -printf '%y%f\0' \) 2>/dev/null
+    find . -mindepth 1 -maxdepth 1 -type d -exec printf 'd%s\0' {} + -o -type l -exec sh -c '
+      for f; do [ -d "$f" ] && k=d || k=l; printf "$k%s\0" "$f"; done' sh {} + -o -exec printf 'f%s\0' {} + 2>/dev/null
   fi
   printf '\0'
 done"#;
@@ -104,7 +105,7 @@ impl Reader {
         }
         let mut names = names.into_iter();
         let path = names.next();
-        let entries = names.map(|name| Entry { folder: name.starts_with('d'), name: name[1..].into() }).collect();
+        let entries = names.map(|name| Entry { folder: name.starts_with('d'), name: name[3..].into() }).collect();
         Some(path.map(|path| (path, entries)))
     }
 }
@@ -453,11 +454,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_virtual_machine_has_files_of_its_own_while_it_is_on() {
-        // Instead of vm.exe, one machine is on and is this computer.
+        // Instead of vm.exe, one machine is on and is this computer, with a find that knows as little as that of Alpine.
         let (mut rig, folder) = (Rig::new(), folder());
         let make = format!(
             r#"echo '#!/bin/sh
-[ "$1 $2 $3" = "--json run dev" ] || exit 1; shift 3; exec "$@"' >{folder}/vm; chmod +x {folder}/vm"#
+[ "$1 $2 $3" = "--json run dev" ] || exit 1; shift 3; PATH={folder}/b:$PATH exec "$@"' >{folder}/vm
+echo '#!/bin/sh
+case "$*" in *-printf* | *\(*) exit 1; esac; exec /usr/bin/find "$@"' >{folder}/b/find
+chmod +x {folder}/vm {folder}/b/find"#
         );
         shell::in_wsl(&make).status().unwrap();
         vms::use_program(&Settings { vm_program: format!("{folder}/vm"), ..Settings::default() });

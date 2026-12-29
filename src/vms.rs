@@ -96,6 +96,16 @@ fn no_qemu(notice: &Notice, told: &str) -> Option<String> {
     }
 }
 
+/// Why a vm.exe that was told to update itself is not newer now, if so.
+fn not_newer(done: Result<String, Notice>, before: Option<String>, now: Option<String>) -> Option<String> {
+    let why = match done {
+        Err(notice) => notice.say(ITSELF).unwrap_or_default(),
+        Ok(_) if now == before => "還沒有新版本".into(),
+        Ok(_) => return None,
+    };
+    Some(format!("這個 vm.exe 太舊，不能新增虛擬機。更新失敗：{why}"))
+}
+
 fn command(program: &Path) -> Command {
     let mut command = Command::new(program);
     #[cfg(windows)]
@@ -225,6 +235,8 @@ fn ports(json: &str) -> Option<Vec<Port>> {
 const FOREIGN: &str = "foreign";
 /// The code of an error that the user can solve by getting QEMU.
 const NO_QEMU: &str = "no qemu";
+/// The text of the error when vm.exe does not know what it is told.
+const USAGE: &str = "usage";
 
 /// A line that vm.exe writes while it works.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -251,11 +263,17 @@ impl Notice {
         self.event == "error"
     }
 
+    /// Whether it is from a vm.exe that does not know something that a newer one does.
+    fn outdated(&self) -> bool {
+        self.failed() && self.text == USAGE
+    }
+
     /// What to tell the user about it, if anything.
     pub fn say(&self, machine: &str) -> Option<String> {
         let first = self.text.lines().next().unwrap_or_default();
         Some(match (self.event.as_str(), self.code.as_str()) {
             ("downloading", "qemu") => format!("正在下載 QEMU… {}%", self.percent),
+            ("downloading", "vm") => format!("正在下載 vm.exe… {}%", self.percent),
             ("downloading", system) => format!("正在下載 {}… {}%", system_name(system), self.percent),
             ("starting", _) => format!("正在啟動 {machine}…"),
             ("hangs", _) => format!("{machine} 啟動到一半卡住，正在重新啟動…"),
@@ -328,13 +346,15 @@ pub enum Answer {
     /// How the download of vm.exe ended, and what was set when it began: whether to have machines, and with which.
     Downloaded(Result<(), String>, (bool, String)),
     NoQemu,
+    /// Updating vm.exe ended. Why it is still too old, if so.
+    Updated(Option<String>),
     /// The user chose vm.exe, the script for a new machine, or QEMU and what is waiting for that.
     Program(PathBuf),
     Script(PathBuf),
     Qemu(PathBuf, Vec<Later>),
 }
 
-/// What to do again when there is QEMU.
+/// What to do again when there is QEMU, or a newer vm.exe.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Later {
     /// Start the shell of this pane.
@@ -431,12 +451,12 @@ pub struct Vms {
     pub port: String,
     pub new: Option<New>,
     pub typing: Option<Field>,
-    /// What could not be done without QEMU.
+    /// What could not be done without QEMU, or with an old vm.exe.
     waiting: Vec<Later>,
 }
 
 impl Vms {
-    /// Whether this pane goes on as soon as there is QEMU.
+    /// Whether this pane goes on as soon as there is QEMU, or a newer vm.exe.
     pub fn waits(&self, pane: usize) -> bool {
         self.work(ITSELF).is_some() && self.waiting.contains(&Later::Pane(pane))
     }
@@ -646,7 +666,28 @@ impl App {
         });
     }
 
-    /// Say in the panes that wait for QEMU how far it is.
+    /// The vm.exe in use is too old for what this pane wants. Let it update itself, and then start the pane once more.
+    fn update_vm(&mut self, pane: usize) {
+        self.vms.waiting.push(Later::Pane(pane));
+        if self.vms.work(ITSELF).is_none() {
+            self.vms.begin(ITSELF, "正在更新 vm.exe…");
+            self.vms_thread(|tell| {
+                let hear = |notice: Notice| {
+                    if let Some(text) = notice.say(ITSELF) {
+                        tell(Answer::Working(ITSELF.into(), text));
+                    }
+                };
+                let before = version(&program());
+                let done = ask(&["update".into()], hear);
+                tell(Answer::Updated(not_newer(done, before, version(&program()))));
+            });
+        }
+        let now = self.vms.work(ITSELF).unwrap_or_default().to_string();
+        self.tell_waiting(&now);
+        self.repaint_bar();
+    }
+
+    /// Say in the panes that wait for QEMU or a newer vm.exe how far it is.
     fn tell_waiting(&mut self, text: &str) {
         for session in self.sessions.iter_mut().filter(|s| self.vms.waiting.contains(&Later::Pane(s.id))) {
             (session.view.note, session.title) = (Some(text.into()), session.shell.name.into());
@@ -654,16 +695,17 @@ impl App {
         self.dirty = true;
     }
 
-    /// Getting QEMU ended. Go on with what needed it, or say in the panes why they cannot.
-    fn qemu_done(&mut self, problem: Option<String>) {
+    /// Getting QEMU or a newer vm.exe ended. Go on with what needed it, or say in the panes why they cannot.
+    fn stop_waiting(&mut self, problem: Option<&str>) {
         if let Some(problem) = problem {
             for session in self.sessions.iter_mut().filter(|s| self.vms.waiting.contains(&Later::Pane(s.id))) {
-                session.problem = Some(problem.clone());
+                session.problem = Some(problem.into());
                 session.title = format!("已結束：{}", session.title);
                 session.show_end();
             }
-            self.vms.failed = Some((ITSELF.into(), problem.clone()));
-            return self.ask_for_qemu(problem);
+            self.vms.failed = Some((ITSELF.into(), problem.into()));
+            self.dirty = true;
+            return;
         }
         for later in std::mem::take(&mut self.vms.waiting) {
             match later {
@@ -789,7 +831,9 @@ impl App {
     pub fn hear_notice(&mut self, id: usize, notice: Notice) {
         let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) else { return };
         let text = notice.say(session.shell.name);
-        if notice.failed() {
+        if notice.outdated() && session.new.is_some() {
+            self.update_vm(id);
+        } else if notice.failed() {
             session.problem = text;
             session.show_end();
             if notice.code == NO_QEMU {
@@ -844,7 +888,7 @@ impl App {
                     .for_each(|(_, now)| *now = text.clone());
             }
             // The user turned the machines off meanwhile.
-            Answer::Done(..) | Answer::NoQemu if !self.settings.vms => {}
+            Answer::Done(..) | Answer::NoQemu | Answer::Updated(_) if !self.settings.vms => {}
             Answer::NoQemu => self.ask_for_qemu(String::new()),
             Answer::Downloaded(done, before) => {
                 self.vms.work.retain(|(machine, _)| machine != ITSELF);
@@ -866,7 +910,19 @@ impl App {
             }
             Answer::Done(name, done, Later::Work(_, _, args)) if name == ITSELF => {
                 self.vms.work.retain(|(machine, _)| *machine != name);
-                self.qemu_done(done.err().and_then(|notice| no_qemu(&notice, args.last()?)));
+                let problem = done.err().and_then(|notice| no_qemu(&notice, args.last()?));
+                self.stop_waiting(problem.as_deref());
+                if let Some(problem) = problem {
+                    self.ask_for_qemu(problem);
+                }
+                self.read_vms();
+            }
+            Answer::Updated(problem) => {
+                self.vms.work.retain(|(machine, _)| machine != ITSELF);
+                self.stop_waiting(problem.as_deref());
+                if problem.is_some() {
+                    self.vms.waiting.clear();
+                }
                 self.read_vms();
             }
             Answer::Done(name, done, again) => {
@@ -952,6 +1008,7 @@ mod tests {
         let downloading = |code: &str| say(&format!(r#"{{"event":"downloading","code":"{code}","percent":43}}"#));
         assert_eq!(downloading("arch").as_deref(), Some("正在下載 Arch… 43%"));
         assert_eq!(downloading("qemu").as_deref(), Some("正在下載 QEMU… 43%"));
+        assert_eq!(downloading("vm").as_deref(), Some("正在下載 vm.exe… 43%"));
         let failed = |code: &str| say(&format!(r#"{{"event":"error","code":"{code}","text":"no network\nx"}}"#));
         assert_eq!(failed("download").as_deref(), Some("下載 Linux 失敗：no network"));
         assert_eq!(failed("qemu").as_deref(), Some("QEMU 沒有準備好：no network"));
@@ -983,6 +1040,21 @@ mod tests {
         assert!(said("other.ZIP").contains("zip 壞了") && !said("other.ZIP").contains("qemu-img"));
         assert!(said("my qemu").contains("資料夾") && said("my qemu").ends_with("qemu-img.exe"));
         assert_eq!(no_qemu(&notice("other"), "download").as_deref(), Some("it has no qemu-img.exe"));
+    }
+
+    #[test]
+    fn a_vm_that_does_not_know_a_new_machine_is_updated_once() {
+        let outdated = |line: &str| Notice::read(line).outdated();
+        assert!(outdated(r#"{"event":"error","text":"usage"}"#));
+        assert!(!outdated(r#"{"event":"error","code":"download","text":"no network"}"#));
+
+        let version = |text: &str| Some(text.to_string());
+        assert_eq!(not_newer(Ok(String::new()), version("0.2.0"), version("0.3.0")), None);
+        let same = not_newer(Ok(String::new()), version("0.2.0"), version("0.2.0"));
+        assert!(same.is_some_and(|why| why.contains("還沒有新版本")), "it would be tried again and again");
+        let failure = Notice::read(r#"{"event":"error","text":"no network\nx"}"#);
+        let failed = not_newer(Err(failure), version("0.2.0"), version("0.2.0"));
+        assert!(failed.is_some_and(|why| why.ends_with("更新失敗：no network")));
     }
 
     #[test]

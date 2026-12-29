@@ -9,12 +9,12 @@
 //! do, and fail if it is wrong. "copying" replaces what the user has in the clipboard. "updating" needs a VDITerm.exe that was built to look
 //! for releases at `RELEASES`. "machines" makes a virtual machine in a folder of its own, and deletes it. It offers the
 //! vm.exe and the QEMU next to VDITerm.exe as releases at `VM_RELEASES`, and both programs have to be built to look
-//! there. "shells" opens the shells of Windows that are on this computer, and programs that it chooses, which are copies
+//! there. "old-vm" makes one with a vm.exe that is too old for that, which is a copy of this program. "shells" opens the shells of Windows that are on this computer, and programs that it chooses, which are copies
 //! of this one. All of these can run at the same time, each with a VDITerm.exe in a folder of its own.
 //!
 //! "app" is VDITerm alone; "all" adds the Windows console host and wsl.exe it started.
 //! It changes the settings and tabs, so use a copy of VDITerm.exe in its own folder, without settings.txt.
-//! DRIVE_SHELL=PowerShell starts with that instead of WSL. "shells" and "machines" do not need WSL then.
+//! DRIVE_SHELL=PowerShell starts with that instead of WSL. "shells", "machines" and "old-vm" do not need WSL then.
 //! The windows are on a desktop of their own, where the user does not see them and cannot close them. Expects this project in ~/git/VDITerm.
 
 #[cfg(not(windows))]
@@ -1158,6 +1158,9 @@ mod windows {
     /// What this program does under another name: a shell that says where it is, as some do without being asked to.
     fn pretend() {
         use std::io::Write;
+        if std::env::current_exe().is_ok_and(|program| program.ends_with("vm.exe")) {
+            return pretend_old_vm();
+        }
         let args = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
         unsafe { SetConsoleMode(GetStdHandle(-11i32 as u32), 7) };
         loop {
@@ -1179,6 +1182,39 @@ mod windows {
             }
         }
     }
+
+    /// What this program does as vm.exe: it writes down what it is told, and does not know --os until it is updated, for
+    /// which there has to be a newer version. A new machine is only starting until its pane is closed.
+    fn pretend_old_vm() {
+        use std::io::Write;
+        let place = |name: &str| std::env::current_exe().expect("this program").with_file_name(name);
+        let told = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(place(VM_LOG));
+        writeln!(log.expect("a file for that"), "{told}").expect("write it down");
+        let new = place(VM_UPDATED).exists();
+        match told.split(' ').next().unwrap_or_default() {
+            "version" => println!(r#"{{"version":"{}"}}"#, if new { "0.3.0" } else { "0.2.0" }),
+            "ls" => println!("[]"),
+            "qemu" => println!(r#"{{"path":"C:\\qemu"}}"#),
+            "update" => {
+                eprintln!(r#"{{"event":"downloading","code":"vm","percent":50}}"#);
+                sleep(Duration::from_secs(2));
+                let _ = std::fs::rename(place(VM_NEWER), place(VM_UPDATED));
+            }
+            "new" if new => {
+                eprintln!(r#"{{"event":"starting"}}"#);
+                let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            }
+            _ => {
+                eprintln!(r#"{{"event":"error","text":"usage"}}"#);
+                std::process::exit(2);
+            }
+        }
+    }
+
+    const VM_LOG: &str = "vm.log";
+    const VM_NEWER: &str = "vm.newer";
+    const VM_UPDATED: &str = "vm.updated";
 
     const CMD: &str = "命令提示字元";
     fn program_files() -> PathBuf {
@@ -1980,6 +2016,70 @@ mod windows {
         checks.finish();
     }
 
+    fn old_vm(program: &str, shots: &str) {
+        let checks = Checks::default();
+        let beside = |name: &str| Path::new(program).with_file_name(name);
+        std::fs::copy(std::env::current_exe().expect("this program"), beside("vm.exe")).unwrap();
+        std::fs::write(beside(VM_NEWER), "").unwrap();
+        let settings = std::fs::read_to_string(beside("settings.txt")).unwrap();
+        std::fs::write(beside("settings.txt"), settings + "vms=true\n").unwrap();
+
+        let (child, _, hwnd, _) = start(program);
+        let wait = |ms| sleep(Duration::from_millis(ms));
+        let shot = |name: &str| {
+            wait(400);
+            screenshot(hwnd, &format!("{shots}/{name}.ppm"));
+        };
+        let mut area: RECT = unsafe { zeroed() };
+        unsafe { GetClientRect(hwnd, &mut area) };
+        let tabs = || saved_tabs(program).matches("tab\t").count();
+        // What vm.exe was told to do, without the questions that change nothing.
+        let told = || {
+            let log = std::fs::read_to_string(beside(VM_LOG)).unwrap_or_default();
+            let changes = |line: &&str| line.starts_with("new ") || line.starts_with("update");
+            log.lines().filter(changes).map(String::from).collect::<Vec<_>>()
+        };
+        let make = || {
+            std::fs::write(beside(VM_LOG), "").unwrap();
+            click(hwnd, area.right as isize - 180, 126);
+            wait(400);
+            key(hwnd, '\n');
+            until(|| told().len() == 2);
+        };
+        let others = other_shells().iter().filter(|(_, path, _)| path.exists()).count();
+        focus(hwnd);
+        click(hwnd, 220 + 55, 16);
+        wait(400);
+        click(hwnd, 220 + 120, 38 + 4 + 32 * (3 + others as isize) + 16);
+        wait(600);
+
+        make();
+        shot("updating-vm");
+        checks.soon("a vm.exe that is too old is updated, and then makes the machine", || told().len() == 3);
+        let all = told();
+        let same = all.len() == 3 && all[1] == "update" && all[0] == all[2] && all[0].contains(" --os ubuntu ");
+        checks.check("the machine is what the user wanted", same);
+        shot("made-after-the-update");
+        key(hwnd, 'x');
+        wait(600);
+        checks.check("in the same pane, which has not ended", tabs() == 2);
+        chord(hwnd, &[VK_CONTROL, VK_SHIFT], 'w');
+        wait(600);
+        key(hwnd, '\n');
+        checks.soon("and can be closed", || tabs() == 1);
+
+        std::fs::remove_file(beside(VM_UPDATED)).unwrap_or_default();
+        make();
+        wait(4000);
+        checks.check("it is not tried again when there is no newer vm.exe", told().len() == 2);
+        shot("no-newer-vm");
+        checks.check("the pane stays, to say that", tabs() == 2);
+        key(hwnd, '\n');
+        checks.soon("and any key closes it", || tabs() == 1);
+        close(child, hwnd);
+        checks.finish();
+    }
+
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain([0]).collect()
     }
@@ -2037,6 +2137,7 @@ mod windows {
             "shells" => Some(shells as _),
             "updating" => Some(updating as _),
             "machines" => Some(machines as _),
+            "old-vm" => Some(old_vm as _),
             _ => None,
         };
         if let Some(group) = group {

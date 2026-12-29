@@ -168,7 +168,7 @@ Ctrl+Shift+E 打開，用法和 VS Code 的檔案總管一樣。關著的時候�
 | QEMU，約 48 MB，解開後約 140 MB | `%USERPROFILE%\.local\share\vm\`，和虛擬機放在一起 | `qemu-system-x86_64.exe`，或下載好的 `qemu-11.2.0-1-windows-amd64.zip` |
 
 - 沒有 `vm.exe` 就打不開這個功能。QEMU 可以晚一點再說，要建立或開啟虛擬機時會再問一次，選好後接著做。
-- 按了「下載」才會連線。之後 `vm.exe` 會自己更新，和 VDITerm 的「自動更新」無關。
+- 按了「下載」才會連線。之後 `vm.exe` 會自己更新，和 VDITerm 的「自動更新」無關。新增虛擬機時如果它太舊，會先更新再接著做。
 - 設定的「虛擬機」看得到現在用哪一份 `vm.exe`，可以換成自己選的，或換回下載的。
 
 打開後會多出這些：
@@ -253,7 +253,8 @@ Claude Code 2.1.295 以後會自己回報這些狀態，不用設定。一般指
 | `make drive WHAT=shells` | 開這台電腦有的 PowerShell 7、Git Bash 和命令提示字元，再選自己的程式當 shell、拿走它、移除它。沒裝的會列出 `SKIP` |
 | `make drive WHAT="stress-held stress-repeated stress-full"` | 把每個功能重複操作，量 CPU 和記憶體並截圖 |
 | `make drive WHAT=soak-60` | 同時跑好幾個分頁，把常用的操作重複 60 分鐘，看記憶體和 handle 有沒有一直增加 |
-| `make drive WHAT=machines` | 從第一次打開開始：下載 `vm.exe` 和 QEMU（用本機的假發行版，不連 GitHub），建立一台虛擬機，把功能用過一遍再刪掉，約 3 分鐘，第一次還要下載約 240 MB 的 Ubuntu。要先在 `../vm` 跑過 `make build build/qemu-11.2.0-1-windows-amd64.zip`；用自己的資料夾，不會動到你的虛擬機 |
+| `make drive WHAT=machines` | 從第一次打開開始：下載 `vm.exe` 和 QEMU（用本機的假發行版，不連 GitHub），建立一台虛擬機，把功能用過一遍再刪掉，約 3 分鐘，第一次還要下載約 330 MB 的 Debian。要先在 `../vm` 跑過 `make build build/qemu-11.2.0-1-windows-amd64.zip`；用自己的資料夾，不會動到你的虛擬機 |
+| `make drive WHAT=old-vm` | 用假的舊版 `vm.exe` 新增虛擬機：會先更新它再接著做，沒有新版本時只試一次並說明原因。不會真的建立虛擬機 |
 | `make drive WHAT=updating` | 從頭到尾更新一次：檢查、安裝、重新啟動、自動更新。用本機的假發行版，不連 GitHub |
 
 `make drive` 的視窗都開在看不見的桌面，不會出現在畫面上，SSH 也是假的，不會連到主機。`copying` 會蓋掉剪貼簿的內容，而且 Windows 鎖定時不能測。其他用法在 `examples/drive.rs` 檔頭。

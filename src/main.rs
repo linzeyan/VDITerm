@@ -1554,9 +1554,11 @@ impl App {
             Event::ChildExit(status) => {
                 (session.exited, session.started) = (true, true);
                 session.code = status.code().map_or(status.to_string(), |code| code.to_string());
-                session.show_end();
-                let what = if session.failed { "無法啟動" } else { "已結束" };
-                session.title = format!("{what}：{}", session.title);
+                if !self.vms.waits(id) {
+                    session.show_end();
+                    let what = if session.failed { "無法啟動" } else { "已結束" };
+                    session.title = format!("{what}：{}", session.title);
+                }
                 self.dirty = true;
                 self.repaint_bar();
             }

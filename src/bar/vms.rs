@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::vms::{
-    Field, ITSELF, LARGEST_DISK, LEAST_DISK, LEAST_MEMORY, Machine, New, Port, Power, Size, USER, all_cpus, all_memory,
+    Field, ITSELF, LARGEST_DISK, LEAST_DISK, LEAST_MEMORY, Machine, New, Port, Power, SYSTEMS, Size, USER, all_cpus,
+    all_memory,
 };
 
 const INSIDE: f32 = 12.0;
@@ -131,7 +132,7 @@ fn gigabytes(memory: u32) -> String {
 
 fn describe(ui: &mut Ui, shown: &Shown, machine: &Machine, field: &mut Rect, order: &mut Option<Order>) {
     let (theme, vms) = (shown.settings.theme, shown.vms);
-    let Machine { name, power, size, used, .. } = machine;
+    let Machine { name, system, power, size, used, .. } = machine;
     let (on, open) = (*power != Power::Off, vms.shown.as_ref() == Some(name));
 
     let at = line(ui, 24.0);
@@ -152,8 +153,9 @@ fn describe(ui: &mut Ui, shown: &Shown, machine: &Machine, field: &mut Rect, ord
     if let Some(work) = work {
         note(ui, INSIDE, work, BRIGHT);
     } else {
-        let sizes = format!("{} CPU · {} · 硬碟 {used:.1}／{} GB", size.cpus, gigabytes(size.memory), size.disk);
-        note(ui, INSIDE, &sizes, MUTED);
+        let Size { cpus, memory, disk } = *size;
+        let about = format!("{system} · {cpus} CPU · {} · 硬碟 {used:.1}／{disk} GB", gigabytes(memory));
+        note(ui, INSIDE, &about, MUTED);
         if let Some((_, problem)) = vms.failed.as_ref().filter(|(machine, _)| machine == name) {
             note(ui, INSIDE, problem, WRONG);
         }
@@ -299,6 +301,14 @@ fn form(ui: &mut Ui, shown: &Shown, new: &New, field: &mut Rect, order: &mut Opt
     let bold = FontId::new(TEXT, FontFamily::Name("bold".into()));
     ui.painter().text(at.left_center(), Align2::LEFT_CENTER, "新的虛擬機", bold, BRIGHT);
 
+    for some in SYSTEMS.chunks(3) {
+        for (at, (system, name, ..)) in columns::<3>(line(ui, ROW)).into_iter().zip(some) {
+            ui.painter().rect_filled(at, ROUND, strip_color(theme));
+            if button_as(ui, id(FORM, name), at, name, None, *system == new.system, hover_color(theme)).clicked() {
+                *order = Some(Order::Plan(Some(New { system, ..new.clone() })));
+            }
+        }
+    }
     let fields = [
         (Field::Name, "名稱", &new.name, vms.free_name(), vms.name_problem()),
         (Field::User, "使用者", &new.user, USER.into(), vms.user_problem()),
@@ -335,7 +345,9 @@ fn form(ui: &mut Ui, shown: &Shown, new: &New, field: &mut Rect, order: &mut Opt
             *order = Some(Order::Plan(Some(New { script: String::new(), ..new.clone() })));
         }
     }
-    note(ui, INSIDE, "Ubuntu 24.04，第一次要下載約 240 MB。", MUTED);
+    for (.., title, megabytes) in SYSTEMS.iter().filter(|(system, ..)| *system == new.system) {
+        note(ui, INSIDE, &format!("{title}，第一次要下載約 {megabytes} MB。"), MUTED);
+    }
 
     let [make, cancel] = columns(line(ui, ROW));
     if act(ui, theme, id(FORM, "建立"), make, "建立", right) {

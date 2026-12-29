@@ -922,7 +922,7 @@ fn settings(
             }
         } else if !vms::news(ui, shown.vms) {
             let at = row(ui, 20.0);
-            ui.painter().text(at.min, Align2::LEFT_TOP, "用 vm.exe 開 Ubuntu 虛擬機。關掉不會刪除。", regular(), MUTED);
+            ui.painter().text(at.min, Align2::LEFT_TOP, "用 vm.exe 開 Linux 虛擬機。關掉不會刪除。", regular(), MUTED);
         }
 
         heading(ui, "快捷鍵");
@@ -1519,7 +1519,8 @@ mod tests {
 
     fn machine(name: &str, power: Power) -> Machine {
         let size = Size { cpus: 2, memory: 2048, disk: 20 };
-        Machine { name: name.into(), power, size, used: 4.4, drive: String::new(), resized: false }
+        let system = "Ubuntu".into();
+        Machine { name: name.into(), system, power, size, used: 4.4, drive: String::new(), resized: false }
     }
 
     #[test]
@@ -1655,6 +1656,8 @@ mod tests {
             (0..2).for_each(|_| assert_eq!(rig.draw(), None));
             assert_eq!(rig.bar.egui.read_response(id("", "建立")).is_some(), right, "{name} {user}");
         }
+        let debian = Order::Plan(Some(New { system: "debian", ..New::default() }));
+        assert_eq!(rig.click(id("", "Debian"), LEFT), Some(Action::Vm(debian)));
         assert_eq!(rig.click(id("", "使用者"), LEFT), Some(Action::Vm(Order::Type(Some(Field::User)))));
         assert_eq!(rig.click(id("", "建立"), LEFT), Some(Action::Vm(Order::Make)));
         assert_eq!(rig.click(id("", "取消"), LEFT), Some(Action::Vm(Order::Plan(None))));

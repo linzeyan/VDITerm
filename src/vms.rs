@@ -24,6 +24,22 @@ pub const LEAST_DISK: u32 = 5;
 pub const LARGEST_DISK: u32 = 1000;
 /// Of a new machine.
 pub const USER: &str = "dev";
+/// The systems that a new machine can have: what vm.exe calls it, its short and its full name, and how many MB it is.
+pub const SYSTEMS: [(&str, &str, &str, u32); 9] = [
+    ("ubuntu", "Ubuntu 24.04", "Ubuntu 24.04", 240),
+    ("ubuntu26", "Ubuntu 26.04", "Ubuntu 26.04", 400),
+    ("debian", "Debian", "Debian 13", 330),
+    ("fedora", "Fedora", "Fedora 45", 580),
+    ("arch", "Arch", "Arch Linux", 550),
+    ("alpine", "Alpine", "Alpine 3.24", 180),
+    ("rocky", "Rocky", "Rocky Linux 10", 570),
+    ("alma", "AlmaLinux", "AlmaLinux 10", 520),
+    ("opensuse", "openSUSE", "openSUSE Leap 16.1", 340),
+];
+
+fn system_name(system: &str) -> &str {
+    SYSTEMS.iter().find(|(id, ..)| *id == system).map_or(system, |(_, name, ..)| name)
+}
 
 /// In the place of the name of a machine, for what is done to vm.exe itself.
 pub const ITSELF: &str = "";
@@ -147,6 +163,7 @@ impl Size {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Machine {
     pub name: String,
+    pub system: String,
     pub power: Power,
     pub size: Size,
     /// How much of the disk is in use, in GB.
@@ -179,6 +196,7 @@ fn machines(json: &str) -> Option<Vec<Machine>> {
         };
         Some(Machine {
             name: m["name"].as_str().filter(|name| is_name(name))?.into(),
+            system: system_name(m["system"].as_str().unwrap_or("ubuntu")).into(),
             power,
             size: Size { cpus: number("cpus")?, memory: number("memoryMB")?, disk: number("diskGB")? },
             used: m["usedGB"].as_f64()?,
@@ -238,7 +256,7 @@ impl Notice {
         let first = self.text.lines().next().unwrap_or_default();
         Some(match (self.event.as_str(), self.code.as_str()) {
             ("downloading", "qemu") => format!("正在下載 QEMU… {}%", self.percent),
-            ("downloading", _) => format!("正在下載 Ubuntu… {}%", self.percent),
+            ("downloading", system) => format!("正在下載 {}… {}%", system_name(system), self.percent),
             ("starting", _) => format!("正在啟動 {machine}…"),
             ("hangs", _) => format!("{machine} 啟動到一半卡住，正在重新啟動…"),
             ("compacting", _) => "正在把 VM 沒在用的硬碟空間還給 Windows…".into(),
@@ -249,13 +267,13 @@ impl Notice {
                 format!("Windows 剩下的記憶體不夠開 {machine}。先關掉一些程式，或把它的記憶體調小")
             }
             ("error", "disk full") => format!("C 槽滿了，{machine} 先停住。清出空間後它會自己繼續"),
-            ("error", "user") => "Ubuntu 自己已經有這個使用者名稱，請換一個".into(),
+            ("error", "user") => "Linux 自己已經有這個使用者名稱，請換一個".into(),
             ("error", "missing") => format!("沒有 {machine} 這台虛擬機"),
             ("error", "exists") => format!("已經有 {machine} 這台虛擬機"),
             ("error", "busy") => format!("別的 vm 指令一直在用 {machine}"),
             ("error", NO_QEMU) => "還沒有 QEMU".into(),
             ("error", "qemu") => format!("QEMU 沒有準備好：{first}"),
-            ("error", "download") => format!("下載 Ubuntu 失敗：{first}"),
+            ("error", "download") => format!("下載 Linux 失敗：{first}"),
             ("error", "init") => format!("初始化腳本失敗，{machine} 還留著：{first}"),
             ("error", "interrupted") => format!("{machine} 還沒開好就被關掉了"),
             ("error", "still on") => format!("{machine} 過了 90 秒還沒關機"),
@@ -328,6 +346,8 @@ pub enum Later {
 /// A machine that is not there yet.
 #[derive(Clone, Debug, PartialEq)]
 pub struct New {
+    /// What vm.exe calls it.
+    pub system: &'static str,
     /// Empty for the one that `Vms::free_name` proposes.
     pub name: String,
     /// Empty for `USER`.
@@ -340,7 +360,7 @@ pub struct New {
 impl Default for New {
     fn default() -> Self {
         let size = Size { cpus: 2, memory: 2048, disk: 20 };
-        Self { name: String::new(), user: String::new(), size, script: String::new() }
+        Self { system: SYSTEMS[0].0, name: String::new(), user: String::new(), size, script: String::new() }
     }
 }
 
@@ -349,7 +369,7 @@ impl New {
     fn args(&self) -> Vec<String> {
         let script = (!self.script.is_empty()).then(|| ["--init".into(), self.script.clone()]);
         let user = if self.user.is_empty() { USER } else { &self.user };
-        let names = ["new", &self.name, "--user", user].map(String::from);
+        let names = ["new", &self.name, "--os", self.system, "--user", user].map(String::from);
         let start = names.into_iter().chain(self.size.args());
         start.chain(script.into_iter().flatten()).chain(["--".into()]).collect()
     }
@@ -455,7 +475,8 @@ impl Vms {
 
     /// The name of a new machine if the user does not give it one.
     pub fn free_name(&self) -> String {
-        let names = std::iter::once("ubuntu".into()).chain((2..).map(|number| format!("ubuntu-{number}")));
+        let system = self.new.as_ref().map_or(SYSTEMS[0].0, |new| new.system);
+        let names = std::iter::once(system.into()).chain((2..).map(|number| format!("{system}-{number}")));
         names.into_iter().find(|name| self.find(name).is_none()).unwrap_or_default()
     }
 
@@ -904,10 +925,17 @@ mod tests {
 
     #[test]
     fn the_lists_of_vm_are_read_and_other_text_is_not() {
-        let dev = r#"[{"name":"dev","state":"running","cpus":2,"memoryMB":2048,"usedGB":4.5,"diskGB":20,"drive":"V:","resized":true}]"#;
+        let dev = r#"[{"name":"dev","system":"debian","state":"running","cpus":2,"memoryMB":2048,"usedGB":4.5,"diskGB":20,"drive":"V:","resized":true}]"#;
         let size = Size { cpus: 2, memory: 2048, disk: 20 };
-        let machine =
-            Machine { name: "dev".into(), power: Power::On, size, used: 4.5, drive: "V:".into(), resized: true };
+        let machine = Machine {
+            name: "dev".into(),
+            system: "Debian".into(),
+            power: Power::On,
+            size,
+            used: 4.5,
+            drive: "V:".into(),
+            resized: true,
+        };
         assert_eq!(machines(dev), Some(vec![machine]));
         assert_eq!(machines(&dev.replace("running", "waiting for disk space")).unwrap()[0].power, Power::Full);
         assert_eq!(machines("[]"), Some(Vec::new()));
@@ -922,10 +950,10 @@ mod tests {
     fn a_notice_says_what_matters_to_the_user() {
         let say = |line: &str| Notice::read(line).say("dev");
         let downloading = |code: &str| say(&format!(r#"{{"event":"downloading","code":"{code}","percent":43}}"#));
-        assert_eq!(downloading("ubuntu").as_deref(), Some("正在下載 Ubuntu… 43%"));
+        assert_eq!(downloading("arch").as_deref(), Some("正在下載 Arch… 43%"));
         assert_eq!(downloading("qemu").as_deref(), Some("正在下載 QEMU… 43%"));
         let failed = |code: &str| say(&format!(r#"{{"event":"error","code":"{code}","text":"no network\nx"}}"#));
-        assert_eq!(failed("download").as_deref(), Some("下載 Ubuntu 失敗：no network"));
+        assert_eq!(failed("download").as_deref(), Some("下載 Linux 失敗：no network"));
         assert_eq!(failed("qemu").as_deref(), Some("QEMU 沒有準備好：no network"));
         assert_eq!(failed("no qemu").as_deref(), Some("還沒有 QEMU"));
         assert_eq!(say(r#"{"event":"ready","text":"dev is ready"}"#), None);
@@ -1019,13 +1047,14 @@ mod tests {
     }
 
     #[test]
-    fn a_new_machine_is_called_ubuntu_or_the_next_number() {
+    fn a_new_machine_is_called_like_its_system_or_the_next_number() {
         let mut vms = Vms::default();
         for expected in ["ubuntu", "ubuntu-2", "ubuntu-3"] {
             assert_eq!(vms.free_name(), expected);
             let size = New::default().size;
             let new = Machine {
                 name: expected.into(),
+                system: "Ubuntu".into(),
                 power: Power::Off,
                 size,
                 used: 1.0,
@@ -1034,15 +1063,17 @@ mod tests {
             };
             vms.machines.get_or_insert_default().push(new);
         }
+        vms.new = Some(New { system: "debian", ..New::default() });
+        assert_eq!(vms.free_name(), "debian");
     }
 
     #[test]
     fn a_new_machine_is_made_with_its_sizes_and_script() {
         let size = Size { cpus: 4, memory: 1536, disk: 30 };
         let mut new = New { name: "work".into(), size, ..New::default() };
-        assert_eq!(new.args().join(" "), "new work --user dev --cpu 4 --mem 1536M --disk 30G --");
+        assert_eq!(new.args().join(" "), "new work --os ubuntu --user dev --cpu 4 --mem 1536M --disk 30G --");
         (new.user, new.script) = ("me".into(), r"C:\my script.sh".into());
-        assert_eq!(new.args()[2..4], ["--user", "me"]);
-        assert_eq!(new.args()[10..], ["--init", r"C:\my script.sh", "--"]);
+        assert_eq!(new.args()[4..6], ["--user", "me"]);
+        assert_eq!(new.args()[12..], ["--init", r"C:\my script.sh", "--"]);
     }
 }

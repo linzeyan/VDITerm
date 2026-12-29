@@ -1747,7 +1747,7 @@ mod windows {
     fn machines(program: &str, shots: &str) {
         const QEMU: &str = "qemu-11.2.0-1-windows-amd64.zip";
         let checks = Checks::default();
-        // The end-to-end test of vm leaves the image of Ubuntu there.
+        // The image of Debian stays there for the next time.
         let home = std::env::temp_dir().join("vm-e2e");
         std::fs::create_dir_all(&home).expect("a folder for the machine");
         unsafe { std::env::set_var("USERPROFILE", &home) };
@@ -1855,6 +1855,8 @@ mod windows {
         shot(hwnd, "no-machines");
         click(hwnd, right - 180, 126);
         shot(hwnd, "names-of-a-new-machine");
+        // Debian, the third button.
+        click(hwnd, right - 80, 136);
         "drive\tme".chars().for_each(|c| key(hwnd, c));
         shot(hwnd, "new-machine");
         key(hwnd, '\n');
@@ -1868,7 +1870,7 @@ mod windows {
         until(|| chosen.exists());
         wait(1500);
         shot(hwnd, "starting");
-        // The mirror of Ubuntu can be ten times slower than usual.
+        // The mirror can be ten times slower than usual.
         let made = (0..3).any(|_| panes(1));
         checks.check("a new machine has a shell", made);
         shot(hwnd, "started");
@@ -1880,6 +1882,7 @@ mod windows {
         }
         line(hwnd, &format!("echo $(uname -n) $(id -un) >{}/host; cd /etc", in_wsl(shots)));
         checks.soon("which is in the machine, for the user with that name", || read("host") == "drive me");
+        checks.check("with the system that was chosen", list().contains(r#""system":"debian""#));
         until(|| saved_tabs(program).contains("/etc"));
         chord(hwnd, &[VK_MENU], 'd');
         checks

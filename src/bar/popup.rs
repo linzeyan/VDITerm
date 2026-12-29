@@ -50,7 +50,7 @@ pub fn show(
     popup: &Popup,
     more: Rect,
     shown: &Shown,
-    icons: &[Option<TextureHandle>],
+    icons: &mut Icons,
     field: &mut Rect,
 ) -> (Rect, Option<Action>) {
     match popup {
@@ -68,6 +68,16 @@ pub fn show(
             };
             let mut lines: Vec<_> =
                 SHELLS.iter().enumerate().map(|(i, shell)| entry("", shell.name, Command::Open(i))).collect();
+            lines.extend(shown.shells.iter().chain(&shown.settings.programs).map(|&shell| {
+                Some(Entry {
+                    icon: "",
+                    name: shell.name,
+                    keys: String::new(),
+                    bold: shown.settings.shell == shell,
+                    usable: true,
+                    action: Action::Open(shell),
+                })
+            }));
             lines.extend(shown.vms.list().iter().map(|machine| {
                 Some(Entry {
                     icon: MACHINE,
@@ -138,13 +148,7 @@ fn sheet(ui: &mut Ui, area: Rect, theme: &Theme) {
     ui.painter().rect(area, 8.0, strip_color(theme), edge, StrokeKind::Inside);
 }
 
-fn menu(
-    ui: &mut Ui,
-    at: Pos2,
-    lines: Vec<Line>,
-    theme: &Theme,
-    icons: &[Option<TextureHandle>],
-) -> (Rect, Option<Action>) {
+fn menu(ui: &mut Ui, at: Pos2, lines: Vec<Line>, theme: &Theme, icons: &mut Icons) -> (Rect, Option<Action>) {
     let height = |line: &Line| if line.is_none() { RULE } else { ROW };
     let size = vec2(MENU, lines.iter().map(height).sum::<f32>() + 2.0 * EDGE);
     let window = ui.ctx().content_rect();
@@ -159,19 +163,27 @@ fn menu(
             ui.painter().hline(area.x_range(), at.center().y, Stroke::new(1.0_f32, hover_color(theme)));
             continue;
         };
-        let response = ui.interact(at, menu_id(name), Sense::click());
+        let shell = match action {
+            Action::Run(Command::Open(shell)) => Some(SHELLS[shell]),
+            Action::Open(shell) => Some(shell).filter(|shell| !shell.is_machine()),
+            _ => None,
+        };
+        let id = menu_id(shell.filter(Shell::is_chosen).map_or(name, |shell| shell.program));
+        let response = ui.interact(at, id, Sense::click());
         if response.contains_pointer() && usable {
             ui.painter().rect_filled(at, ROUND, pointed_color(&response, hover_color(theme)));
         }
         let (color, faint) = if usable { (BRIGHT, MUTED) } else { (DIM, DIM) };
         let center = at.left_center() + vec2(20.0, 0.0);
-        if let Some(shell) = SHELLS.iter().find(|shell| shell.name == name) {
+        if let Some(shell) = shell {
             draw_icon(ui, icons, shell, center);
         }
         ui.painter().text(center, Align2::CENTER_CENTER, icon, FontId::proportional(ICON), color);
         let font = if bold { FontId::new(TEXT, FontFamily::Name("bold".into())) } else { regular() };
-        ui.painter().text(at.left_center() + vec2(40.0, 0.0), Align2::LEFT_CENTER, name, font, color);
-        ui.painter().text(at.right_center() - vec2(12.0, 0.0), Align2::RIGHT_CENTER, keys, regular(), faint);
+        let inside = at.with_max_x(at.right() - 12.0);
+        let name_at = at.left_center() + vec2(40.0, 0.0);
+        ui.painter().with_clip_rect(inside).text(name_at, Align2::LEFT_CENTER, name, font, color);
+        ui.painter().text(inside.right_center(), Align2::RIGHT_CENTER, keys, regular(), faint);
         if response.clicked() && usable {
             chosen = Some(action);
         }

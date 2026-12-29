@@ -44,6 +44,8 @@ pub struct Settings {
     pub files_width: u32,
     /// Started with the window and with the first shortcut.
     pub shell: Shell,
+    /// The programs that the user added to the shells.
+    pub programs: Vec<Shell>,
     pub theme: &'static Theme,
     /// Empty until the user chooses one.
     pub font: String,
@@ -72,6 +74,7 @@ impl Default for Settings {
             files: false,
             files_width: 280,
             shell: SHELLS[0],
+            programs: Vec::new(),
             theme: &THEMES[0],
             font: String::new(),
             scrollback: 100_000,
@@ -116,6 +119,7 @@ impl Settings {
         text += &format!("padding={padding}\ncursor={cursor}\nfiles={files}\nfiles_width={files_width}\n");
         text += &format!("shell={shell}\ncolors={theme}\nfont={font}\nscrollback={scrollback}\n");
         text += &format!("ask={ask}\nupdate={update}\nvms={vms}\nvm_program={vm_program}\n");
+        self.programs.iter().for_each(|program| text += &format!("program={}\n", program.saved()));
         for ((_, name, default), keys) in SHORTCUTS.iter().zip(&self.keys) {
             let keys = keys.map_or(String::new(), |keys| keys.to_string());
             if keys != *default {
@@ -148,6 +152,10 @@ impl Settings {
                 "files_width" => settings.files_width = within(FILES, settings.files_width),
                 "letter_spacing" => settings.letter_spacing = within(LETTER_SPACING, settings.letter_spacing),
                 "shell" => settings.shell = Shell::from_saved(value).unwrap_or(settings.shell),
+                "program" => {
+                    let program = Shell::from_saved(value).filter(Shell::is_chosen);
+                    settings.programs.extend(program.filter(|program| !settings.programs.contains(program)));
+                }
                 "colors" => settings.theme = THEMES.iter().find(|t| t.name == value).unwrap_or(settings.theme),
                 "font" => settings.font = value.into(),
                 "scrollback" => {
@@ -240,6 +248,8 @@ mod tests {
             // Two shortcuts that swapped keys.
             settings.bind(row("左右分割"), Chord::parse("Alt+Shift+D"));
             settings.bind(row("上下分割"), Chord::parse("Alt+D"));
+            settings.programs = vec![Shell::chosen("nu", r"D:\a=b\nu.exe"), Shell::chosen("nu（c）", r"D:\c\nu.exe")];
+            settings.shell = settings.programs[1];
             assert_eq!(Settings::parse(&settings.text()), settings);
             (settings.vms, settings.shell) = (true, Shell::machine("dev"));
             settings.vm_program = r"D:\我的 程式\vm.exe".into();
@@ -264,7 +274,7 @@ mod tests {
 
     #[test]
     fn a_damaged_file_cannot_make_the_window_unusable() {
-        let damaged = "cell=0\nline_height=0\nletter_spacing=-1\npadding=x\ncursor=x\nfiles=x\nfiles_width=1\nshell=\ncolors=Pink\nscrollback=99999001\nask=x\nupdate=x\nnonsense\n搜尋=x\nNo such shortcut=Ctrl+T\n";
+        let damaged = "cell=0\nline_height=0\nletter_spacing=-1\npadding=x\ncursor=x\nfiles=x\nfiles_width=1\nshell=\ncolors=Pink\nscrollback=99999001\nask=x\nupdate=x\nprogram=WSL\nprogram=\nprogram=nu|\nnonsense\n搜尋=x\nNo such shortcut=Ctrl+T\n";
         assert_eq!(Settings::parse(damaged), Settings::default());
         assert_eq!(Settings::parse("cell=100000\r\nshell=PowerShell\r\n").cell, 9);
         assert_eq!(Settings::parse("cell=100000\r\nshell=PowerShell\r\n").shell, SHELLS[1]);

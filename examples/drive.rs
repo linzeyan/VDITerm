@@ -7,11 +7,14 @@
 //! what it leaves behind. "soak-60" does a bit of everything again and again for 60 minutes.
 //! The commands "copying", "two-windows", "panes", "folding", "closing", "files", "saving" and "updating" check what they
 //! do, and fail if it is wrong. "copying" replaces what the user has in the clipboard. "updating" needs a VDITerm.exe that was built to look
-//! for releases at `RELEASES`. "machines" makes a virtual machine with the vm.exe next to VDITerm.exe, in a folder of its
-//! own, and deletes it. All of these can run at the same time, each with a VDITerm.exe in a folder of its own.
+//! for releases at `RELEASES`. "machines" makes a virtual machine in a folder of its own, and deletes it. It offers the
+//! vm.exe and the QEMU next to VDITerm.exe as releases at `VM_RELEASES`, and both programs have to be built to look
+//! there. "shells" opens the shells of Windows that are on this computer, and programs that it chooses, which are copies
+//! of this one. All of these can run at the same time, each with a VDITerm.exe in a folder of its own.
 //!
 //! "app" is VDITerm alone; "all" adds the Windows console host and wsl.exe it started.
 //! It changes the settings and tabs, so use a copy of VDITerm.exe in its own folder, without settings.txt.
+//! DRIVE_SHELL=PowerShell starts with that instead of WSL. "shells" and "machines" do not need WSL then.
 //! The windows are on a desktop of their own, where the user does not see them and cannot close them. Expects this project in ~/git/VDITerm.
 
 #[cfg(not(windows))]
@@ -28,7 +31,7 @@ mod windows {
     use std::cell::Cell;
     use std::mem::zeroed;
     use std::os::windows::io::AsRawHandle;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command};
     use std::ptr::{null, null_mut};
     use std::sync::{Arc, Mutex};
@@ -48,6 +51,7 @@ mod windows {
         GetProcessHandleCount, GetProcessId, OpenProcess, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
         STARTUPINFOW, WaitForSingleObject,
     };
+    use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MAPVK_VK_TO_VSC, MapVirtualKeyW, SetKeyboardState, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT, VkKeyScanW,
     };
@@ -55,6 +59,8 @@ mod windows {
 
     unsafe extern "system" {
         fn QueryProcessCycleTime(process: HANDLE, cycles: *mut u64) -> i32;
+        fn GetStdHandle(which: u32) -> HANDLE;
+        fn SetConsoleMode(console: HANDLE, mode: u32) -> i32;
     }
 
     unsafe extern "system" fn find(hwnd: HWND, found: LPARAM) -> i32 {
@@ -165,14 +171,19 @@ mod windows {
     }
 
     fn color(hwnd: HWND, x: isize, y: isize) -> u32 {
-        let (w, _, pixels) = pixels(hwnd);
+        let mut area: RECT = unsafe { zeroed() };
+        unsafe { GetClientRect(hwnd, &mut area) };
+        let (w, h, pixels) = pixels(hwnd);
+        let (x, y) = (x * w as isize / area.right as isize, y * h as isize / area.bottom as isize);
         let at = (y as usize * w as usize + x as usize) * 4;
         u32::from_be_bytes([0, pixels[at + 2], pixels[at + 1], pixels[at]])
     }
 
-    /// The width, the height, and four bytes for each pixel: blue, green, red, and one that is not used.
+    /// The width, the height, and four bytes for each pixel: blue, green, red, and one that is not used. These are the
+    /// pixels of the screen. Everywhere else Windows counts for us as if its scale was 100%.
     fn pixels(hwnd: HWND) -> (i32, i32, Vec<u8>) {
         unsafe {
+            let before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let mut area: RECT = zeroed();
             GetClientRect(hwnd, &mut area);
             let (w, h) = (area.right, area.bottom);
@@ -191,6 +202,7 @@ mod windows {
             DeleteObject(bitmap);
             DeleteDC(dc);
             ReleaseDC(hwnd, screen);
+            SetThreadDpiAwarenessContext(before);
             (w, h, pixels)
         }
     }
@@ -411,10 +423,10 @@ mod windows {
                 p.hold("menu closed");
                 chord(hwnd, &[VK_CONTROL], ',');
                 p.hold("settings open");
-                click(hwnd, right - 180, 556);
+                click(hwnd, right - 180, 632);
                 p.hold("list of fonts open");
                 p.run("scrolling the settings", 30, |i| wheel(hwnd, if i < 15 { -1 } else { 1 }));
-                click(hwnd, right - 180, 556);
+                click(hwnd, right - 180, 632);
                 chord(hwnd, &[VK_CONTROL], ',');
                 chord(hwnd, &ctrl_shift, 'h');
                 p.hold("list of hosts open");
@@ -502,10 +514,10 @@ mod windows {
                 chord(hwnd, &[VK_CONTROL], 'c');
                 chord(hwnd, &[VK_CONTROL], ',');
                 p.run("changing the colours", 30, |i| click(hwnd, right - 98 - 164 * (i % 2), 366));
-                click(hwnd, right - 180, 556);
+                click(hwnd, right - 180, 632);
                 wait(200);
-                p.run("changing the font", 30, |i| click(hwnd, right - 180, 594 + 38 * (i % 3)));
-                click(hwnd, right - 180, 556);
+                p.run("changing the font", 30, |i| click(hwnd, right - 180, 670 + 38 * (i % 3)));
+                click(hwnd, right - 180, 632);
                 chord(hwnd, &[VK_CONTROL], ',');
                 p.run("opening 9 tabs", 9, |_| {
                     chord(hwnd, &ctrl_shift, 't');
@@ -1014,7 +1026,7 @@ mod windows {
         checks.check("it asks while a program is running", tabs() == 2);
         chord(hwnd, &[VK_CONTROL], ',');
         wait(400);
-        click(hwnd, area.right as isize - 98, 792);
+        click(hwnd, area.right as isize - 98, 868);
         wait(400);
         screenshot(hwnd, &format!("{shots}/setting.ppm"));
         let settings = std::fs::read_to_string(Path::new(program).with_file_name("settings.txt")).unwrap_or_default();
@@ -1143,6 +1155,228 @@ mod windows {
         checks.finish();
     }
 
+    /// What this program does under another name: a shell that says where it is, as some do without being asked to.
+    fn pretend() {
+        use std::io::Write;
+        let args = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+        unsafe { SetConsoleMode(GetStdHandle(-11i32 as u32), 7) };
+        loop {
+            let folder = std::env::current_dir().expect("a folder").display().to_string();
+            let folder = if args.is_empty() { folder } else { folder.replace('\\', "/") };
+            print!("\x1b]9;9;{folder}\x07{folder}$ ");
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line).is_err() || line.trim() == "exit" {
+                std::process::exit(3);
+            }
+            match line.trim().split_once(' ') {
+                Some(("cd", path)) => drop(std::env::set_current_dir(path)),
+                Some(("how", path)) => {
+                    let here = std::env::var("CHERE_INVOKING").unwrap_or_default();
+                    std::fs::write(path, format!("{args} {here}")).expect("write how it was started");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    const CMD: &str = "命令提示字元";
+    fn program_files() -> PathBuf {
+        std::env::var("PROGRAM_FILES").map_or(r"C:\Program Files".into(), PathBuf::from)
+    }
+
+    fn other_shells() -> [(&'static str, PathBuf, &'static str); 3] {
+        [
+            ("PowerShell 7", program_files().join(r"PowerShell\7\pwsh.exe"), r"cd C:\Windows"),
+            ("Git Bash", program_files().join(r"Git\git-bash.exe"), "cd /c/Windows"),
+            (CMD, r"C:\Windows\System32\cmd.exe".into(), r"cd /d C:\Windows"),
+        ]
+    }
+
+    fn shells(program: &str, shots: &str) {
+        let checks = Checks::default();
+        let this = std::env::current_exe().expect("this program");
+        let place = |name: &str| format!(r"{shots}\{name}");
+        let [own, git, bash] = [r"my tools\echo shell.exe", r"Git\git-bash.exe", r"Git\bin\bash.exe"].map(place);
+        for copy in [&own, &git, &bash] {
+            std::fs::create_dir_all(Path::new(copy).parent().unwrap()).unwrap();
+            std::fs::copy(&this, copy).unwrap();
+        }
+        std::fs::create_dir_all(place(r"work\one & two")).unwrap();
+        std::fs::write(place(r"work\x y.txt"), "").unwrap();
+
+        let (own_path, others) = (program_files(), std::env::var("PATH").unwrap_or_default());
+        let own_path = own_path.display();
+        unsafe { std::env::set_var("PATH", format!(r"{own_path}\PowerShell\7;{own_path}\Git\cmd;{others}")) };
+        let (mut child, _, hwnd, _) = start(program);
+        let wait = |ms| sleep(Duration::from_millis(ms));
+        let mut area: RECT = unsafe { zeroed() };
+        unsafe { GetClientRect(hwnd, &mut area) };
+        let right = area.right as isize;
+        let shot = |hwnd, name: &str| {
+            wait(400);
+            screenshot(hwnd, &format!("{shots}/{name}.ppm"));
+        };
+        let settings =
+            || std::fs::read_to_string(Path::new(program).with_file_name("settings.txt")).unwrap_or_default();
+        let tabs = || saved_tabs(program).matches("tab\t").count();
+        // Where the panes of a shell are.
+        let folders = |shell: &str| {
+            let (tabs, start) = (saved_tabs(program), format!("pane\t{shell}\t"));
+            let panes = tabs.lines().filter(|line| line.starts_with(&start));
+            panes.map(|line| line.rsplit('\t').next().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        let (ctrl_shift, windows, system) = ([VK_CONTROL, VK_SHIFT], r"C:\Windows", r"C:\Windows\System32");
+        let menu = |hwnd, tabs: isize| click(hwnd, tabs * 220 + 55, 16);
+        focus(hwnd);
+
+        let (there, missing): (Vec<_>, Vec<_>) = other_shells().into_iter().partition(|(_, path, _)| path.exists());
+        missing.iter().for_each(|(name, ..)| println!("SKIP {name} is not on this computer"));
+        let item = |i: usize| 38 + 4 + 32 * (2 + i as isize) + 16;
+        for (i, (name, _, to_windows)) in there.iter().enumerate() {
+            menu(hwnd, 1);
+            shot(hwnd, "menu");
+            click(hwnd, 220 + 120, item(i));
+            prompts(program, 2);
+            checks.check(&format!("{name} opens from the menu"), folders(name).len() == 1);
+            line(hwnd, to_windows);
+            checks.soon("it tells its folder", || folders(name) == [windows]);
+            chord(hwnd, &[VK_MENU], 'd');
+            until(|| folders(name).len() == 2);
+            wait(1500);
+            line(hwnd, "cd System32");
+            checks.soon("a second pane starts in the same one", || folders(name) == [windows, system]);
+            line(hwnd, "echo 1");
+            "abc".chars().for_each(|c| key(hwnd, c));
+            shot(hwnd, &format!("panes-{i}"));
+            chord(hwnd, &[VK_MENU], 'k');
+            shot(hwnd, &format!("cleared-{i}"));
+            chord(hwnd, &[VK_CONTROL], 'c');
+            line(hwnd, "exit");
+            checks.soon("the pane closes with its shell", || folders(name) == [windows]);
+            line(hwnd, "ping -n 100 127.0.0.1");
+            wait(1500);
+            chord(hwnd, &ctrl_shift, 'w');
+            shot(hwnd, &format!("question-{i}"));
+            key(hwnd, '\x1b');
+            wait(500);
+            checks.check("it asks while a program is running", tabs() == 2);
+            chord(hwnd, &[VK_CONTROL], 'c');
+            wait(1000);
+            chord(hwnd, &ctrl_shift, 'w');
+            checks.soon("but not when that has ended", || tabs() == 1);
+        }
+
+        menu(hwnd, 1);
+        click(hwnd, 220 + 120, item(there.len() - 1));
+        prompts(program, 2);
+        line(hwnd, &format!("cd /d {}", place("work")));
+        until(|| folders(CMD) == [place("work")]);
+        chord(hwnd, &ctrl_shift, 'e');
+        wait(700);
+        "copy ".chars().for_each(|c| key(hwnd, c));
+        (0..2).for_each(|_| click(hwnd, 100, 72 + 24 + 12));
+        line(hwnd, "copied");
+        checks.soon("a file of the list is typed with quotes", || Path::new(&place(r"work\copied")).exists());
+        let folder = (100, 72 + 12);
+        post(hwnd, WM_MOUSEMOVE, 0, folder.0, folder.1);
+        post(hwnd, WM_RBUTTONDOWN, 2, folder.0, folder.1);
+        post(hwnd, WM_RBUTTONUP, 0, folder.0, folder.1);
+        shot(hwnd, "files");
+        click(hwnd, 200, folder.1 + 4 + 64 + 9 + 16);
+        checks.soon("and cmd goes to a folder of the list", || folders(CMD) == [place(r"work\one & two")]);
+        chord(hwnd, &ctrl_shift, 'e');
+
+        // Below the rows of two shells each, a program takes the place of the button that asks for one.
+        let button = 480 + 38 * (2 + there.len()).div_ceil(2) as isize;
+        let choose = |y, path: &str| {
+            click(hwnd, right - 180, y);
+            until(|| !asking(child.id()).1.is_null());
+            // It empties the field once more.
+            wait(1500);
+            choose_file(asking(child.id()), path);
+        };
+        let open = |hwnd| chord(hwnd, &ctrl_shift, 't');
+        chord(hwnd, &[VK_CONTROL], ',');
+        shot(hwnd, "settings");
+        choose(button, &own);
+        let echo = format!("echo shell|{own}");
+        let default = |shell: &str| settings().contains(&format!("\nshell={shell}\n"));
+        let added = |shell: &str| settings().contains(&format!("\nprogram={shell}\n"));
+        checks.soon("a program that the user chooses is the default", || default(&echo) && added(&echo));
+        shot(hwnd, "settings-with-a-program");
+        choose(button + 38, r"C:\Windows\System32\cmd.exe");
+        checks.soon("one that is known is not added", || default(CMD) && settings().matches("\nprogram=").count() == 1);
+        choose(button + 38, &bash);
+        let git = format!("git-bash|{git}");
+        checks.soon("Git Bash is known by its folder", || default(&git) && added(&git));
+        shot(hwnd, "settings-with-two-programs");
+        key(hwnd, '\x1b');
+        open(hwnd);
+        prompts(program, 3);
+        line(hwnd, &format!("how {}", place("how")));
+        checks.soon("and started as one", || {
+            std::fs::read_to_string(place("how")).is_ok_and(|how| how == "--login -i 1")
+        });
+        line(hwnd, "cd /Windows");
+        checks.soon("its folder is one of Windows", || folders(&git) == [windows]);
+        chord(hwnd, &ctrl_shift, 'w');
+        until(|| tabs() == 2);
+
+        chord(hwnd, &[VK_CONTROL], ',');
+        wait(300);
+        click(hwnd, right - 260, button);
+        checks.soon("the user goes back to another program", || default(&echo));
+        key(hwnd, '\x1b');
+        open(hwnd);
+        prompts(program, 3);
+        line(hwnd, r"cd C:\Windows");
+        until(|| folders(&echo) == [windows]);
+        chord(hwnd, &[VK_MENU], 'd');
+        until(|| folders(&echo).len() == 2);
+        wait(1000);
+        line(hwnd, "cd System32");
+        checks.soon("a program that tells its folder is followed", || folders(&echo) == [windows, system]);
+        shot(hwnd, "program");
+        line(hwnd, "exit");
+        checks.soon("and its pane closes with it", || folders(&echo) == [windows]);
+
+        // As if the computer was switched off, and the program was gone afterwards.
+        let _ = child.kill();
+        let _ = child.wait();
+        wait(500);
+        std::fs::rename(place("my tools"), place("away")).expect("nobody uses it");
+        let before = saved_tabs(program);
+        let (child, _, hwnd, _) = start(program);
+        focus(hwnd);
+        shot(hwnd, "program-is-gone");
+        key(hwnd, 'x');
+        wait(500);
+        let same = saved_tabs(program) == before && folders(&echo) == [windows];
+        checks.check("the window opens with the same tabs", same);
+        open(hwnd);
+        wait(1000);
+        line(hwnd, "x");
+        shot(hwnd, "a-new-tab-without-program");
+        checks.check("a new tab says it too, and stays whatever is typed", folders(&echo).len() == 2);
+        chord(hwnd, &ctrl_shift, 'w');
+        checks.soon("it can be closed", || tabs() == 3);
+        chord(hwnd, &[VK_CONTROL], '2');
+        line(hwnd, r"cd ..\..");
+        checks.soon("cmd is back in its folder", || folders(CMD) == [shots]);
+
+        chord(hwnd, &[VK_CONTROL], ',');
+        wait(300);
+        click(hwnd, right - 48, button);
+        checks.soon("a program can be removed, and WSL is the default", || default("WSL") && !added(&echo));
+        checks.check("only that one", added(&git));
+        shot(hwnd, "removed");
+        key(hwnd, '\x1b');
+        close(child, hwnd);
+        ["my tools", "away", "Git", "work"].iter().for_each(|name| drop(std::fs::remove_dir_all(place(name))));
+        checks.finish();
+    }
+
     /// The window that asks where to save, and the field for the name in it.
     unsafe extern "system" fn dialog(hwnd: HWND, found: LPARAM) -> i32 {
         let found = unsafe { &mut *(found as *mut (u32, HWND)) };
@@ -1159,6 +1393,25 @@ mod windows {
         !wanted as i32
     }
 
+    /// The window in which this process asks for a file, and the field for its name.
+    fn asking(process: u32) -> (HWND, HWND) {
+        let mut asking: (u32, HWND) = (process, null_mut());
+        let mut field: (u32, HWND) = (0, null_mut());
+        unsafe {
+            EnumWindows(Some(dialog), &mut asking as *mut _ as LPARAM);
+            EnumChildWindows(asking.1, Some(dialog), &mut field as *mut _ as LPARAM);
+        }
+        (asking.1, field.1)
+    }
+
+    fn choose_file((asking, field): (HWND, HWND), path: &str) {
+        unsafe {
+            SendMessageW(field, WM_SETTEXT, 0, wide(path).as_ptr() as LPARAM);
+            PostMessageW(asking, WM_COMMAND, IDOK as usize, 0);
+        }
+        sleep(Duration::from_secs(1));
+    }
+
     fn saving(program: &str, shots: &str) {
         let checks = Checks::default();
         let (child, _, hwnd, _) = start(program);
@@ -1167,20 +1420,13 @@ mod windows {
         sleep(Duration::from_secs(1));
         chord(hwnd, &[VK_CONTROL, VK_SHIFT], 's');
         sleep(Duration::from_secs(3));
-        let mut asking: (u32, HWND) = (child.id(), null_mut());
-        let mut field: (u32, HWND) = (0, null_mut());
-        unsafe { EnumWindows(Some(dialog), &mut asking as *mut _ as LPARAM) };
-        checks.check("it asks where", !asking.1.is_null());
-        unsafe { EnumChildWindows(asking.1, Some(dialog), &mut field as *mut _ as LPARAM) };
+        let asking = asking(child.id());
+        checks.check("it asks where", !asking.0.is_null());
         let mut name = [0u16; 256];
-        unsafe { SendMessageW(field.1, WM_GETTEXT, 256, name.as_mut_ptr() as LPARAM) };
+        unsafe { SendMessageW(asking.1, WM_GETTEXT, 256, name.as_mut_ptr() as LPARAM) };
         println!("name: {}", String::from_utf16_lossy(&name).trim_end_matches('\0'));
         let path = format!("{shots}\\saved");
-        unsafe {
-            SendMessageW(field.1, WM_SETTEXT, 0, wide(&path).as_ptr() as LPARAM);
-            PostMessageW(asking.1, WM_COMMAND, IDOK as usize, 0);
-        }
-        sleep(Duration::from_secs(1));
+        choose_file(asking, &path);
         let text = std::fs::read_to_string(format!("{path}.txt")).unwrap_or_default();
         let lines: Vec<_> = text.lines().collect();
         println!("{} lines, {:?} … {:?}", lines.len(), &lines[..lines.len().min(3)], lines.last());
@@ -1370,37 +1616,43 @@ mod windows {
 
     /// As in scripts/drive.sh.
     const RELEASES: &str = "127.0.0.1:47123";
+    const VM_RELEASES: &str = "127.0.0.1:47124";
 
-    /// Offer releases like GitHub does. What is in the mutex is the version and its program.
-    fn serve(release: Arc<Mutex<(&'static str, Vec<u8>)>>) {
+    /// Offer releases like GitHub does. `file` has what belongs to a path. The second half of it waits for `gate`.
+    fn serve(address: &str, gate: Arc<Mutex<()>>, file: impl Fn(&str) -> Vec<u8> + Send + 'static) {
         use std::io::{BufRead, BufReader, Write};
-        let sum = |data: &[u8]| {
-            let mut sum = [0u8; 32];
-            let (kind, length) = (BCRYPT_SHA256_ALG_HANDLE, data.len() as u32);
-            unsafe { BCryptHash(kind, null(), 0, data.as_ptr(), length, sum.as_mut_ptr(), 32) };
-            sum.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
-        };
-        let server = std::net::TcpListener::bind(RELEASES).expect("no other test like this");
+        let server = std::net::TcpListener::bind(address).expect("no other test like this");
         std::thread::spawn(move || {
             for mut stream in server.incoming().flatten() {
                 let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
                 let request = lines.next().unwrap_or_default();
                 lines.find(|line| line.is_empty());
-                let (version, new) = release.lock().unwrap().clone();
-                let body = if request.contains("/latest/download/latest.txt ") {
-                    format!("{version}\n{}  VDITerm.exe\n", sum(&new)).into_bytes()
-                } else {
-                    let asset = format!("/download/v{version}/vditerm-{version}-windows-amd64.zip ");
-                    assert!(request.contains(&asset), "{request}");
-                    let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-                    archive.start_file("VDITerm.exe", zip::write::SimpleFileOptions::default()).unwrap();
-                    archive.write_all(&new).unwrap();
-                    archive.finish().unwrap().into_inner()
-                };
+                let body = file(request.split(' ').nth(1).unwrap_or_default());
                 let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                let _ = stream.write_all(&[head.as_bytes(), &body].concat());
+                let (first, second) = body.split_at(body.len() / 2);
+                let _ = stream.write_all(&[head.as_bytes(), first].concat());
+                drop(gate.lock());
+                let _ = stream.write_all(second);
             }
         });
+    }
+
+    /// The file of the newest release of a program at this path, which is its list or its archive.
+    fn released(path: &str, program: &str, version: &str, data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let name = program.trim_end_matches(".exe").to_lowercase();
+        if path == "/latest/download/latest.txt" {
+            let mut sum = [0u8; 32];
+            let (kind, length) = (BCRYPT_SHA256_ALG_HANDLE, data.len() as u32);
+            unsafe { BCryptHash(kind, null(), 0, data.as_ptr(), length, sum.as_mut_ptr(), 32) };
+            let sum = sum.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            return format!("{version}\n{sum}  {program}\n").into_bytes();
+        }
+        assert_eq!(path, format!("/download/v{version}/{name}-{version}-windows-amd64.zip"));
+        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        archive.start_file(program, zip::write::SimpleFileOptions::default()).unwrap();
+        archive.write_all(data).unwrap();
+        archive.finish().unwrap().into_inner()
     }
 
     fn updating(program: &str, shots: &str) {
@@ -1409,7 +1661,11 @@ mod windows {
         let old = std::fs::read(program).unwrap();
         let version = |more: usize| [old.clone(), vec![0; more]].concat();
         let release = Arc::new(Mutex::new(("99.0.1", version(1))));
-        serve(release.clone());
+        let newest = release.clone();
+        serve(RELEASES, Arc::default(), move |path| {
+            let (version, new) = newest.lock().unwrap().clone();
+            released(path, "VDITerm.exe", version, &new)
+        });
         let installed =
             |more: usize| std::fs::metadata(program).is_ok_and(|file| file.len() == (old.len() + more) as u64);
         let left = || {
@@ -1453,17 +1709,17 @@ mod windows {
         prompts(program, 2);
         let tabs = saved_tabs(program);
         settings(hwnd);
-        click(hwnd, button, 868);
+        click(hwnd, button, 944);
         sleep(Duration::from_secs(2));
         shot(hwnd, "found");
         checks.check("nothing is installed before the user says so", installed(0) && left() == 0);
-        click(hwnd, button, 868);
+        click(hwnd, button, 944);
         checks.soon("the new program is installed", || installed(1));
         shot(hwnd, "installed");
         checks.check("the old one stays while it runs", left() == 1);
         line(hwnd, "sleep 100");
         sleep(Duration::from_millis(500));
-        click(hwnd, button, 868);
+        click(hwnd, button, 944);
         shot(hwnd, "question");
         key(hwnd, '\n');
         let second = next(child, job);
@@ -1472,14 +1728,14 @@ mod windows {
 
         *release.lock().unwrap() = ("99.0.2", version(2));
         settings(second.1);
-        click(second.1, automatic, 868);
+        click(second.1, automatic, 944);
         checks.soon("turning it on updates at once", || installed(2));
         checks.soon("the program from before is removed", || left() == 1);
         settings(second.1);
         click(second.1, 220 + 55, 16);
         shot(second.1, "menu");
         *release.lock().unwrap() = ("99.0.3", version(3));
-        click(second.1, 320, 332);
+        click(second.1, 320, 396);
         let third = until(|| !started(job).contains(&(second.0 as usize)) && !started(job).is_empty());
         checks.check("it starts again from the menu", third);
         checks.soon("and updates by itself", || installed(3));
@@ -1489,19 +1745,42 @@ mod windows {
     }
 
     fn machines(program: &str, shots: &str) {
+        const QEMU: &str = "qemu-11.2.0-1-windows-amd64.zip";
         let checks = Checks::default();
         // The end-to-end test of vm leaves the image of Ubuntu there.
         let home = std::env::temp_dir().join("vm-e2e");
         std::fs::create_dir_all(&home).expect("a folder for the machine");
-        unsafe { ["LOCALAPPDATA", "USERPROFILE"].iter().for_each(|name| std::env::set_var(name, &home)) };
+        unsafe { std::env::set_var("USERPROFILE", &home) };
+        let [beside, qemu] = ["vm.exe", QEMU].map(|name| Path::new(program).with_file_name(name));
         let vm = |args: &[&str]| {
-            let out =
-                Command::new(Path::new(program).with_file_name("vm.exe")).args(args).output().expect("run vm.exe");
+            let out = Command::new(&beside).args(args).output().expect("run vm.exe");
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
         let list = || vm(&["--json", "ls"]);
         // Clicks below count on an empty list; "e2e" is what a part of the test of vm leaves.
         ["drive", "e2e"].iter().for_each(|name| drop(vm(&["rm", name, "--yes"])));
+        let version = vm(&["version"]);
+        // They are only to be had from the releases now.
+        let take = |path: &Path| {
+            let data = std::fs::read(path).expect("there for the test");
+            assert!(until(|| std::fs::remove_file(path).is_ok()), "somebody uses {}", path.display());
+            data
+        };
+        let (new_vm, new_qemu) = (take(&beside), take(&qemu));
+        for file in home.join(r".local\share\vm").read_dir().into_iter().flatten().flatten() {
+            if file.file_name().to_string_lossy().starts_with("qemu-") {
+                std::fs::remove_dir_all(file.path()).expect("no machine is on");
+            }
+        }
+        let chosen = home.join(r".config\vm\settings.json");
+        let _ = std::fs::remove_file(&chosen);
+        let gate = Arc::new(Mutex::new(()));
+        let offer = |gate: Arc<Mutex<()>>| {
+            serve(VM_RELEASES, gate, move |path| match path.ends_with(QEMU) {
+                true => new_qemu.clone(),
+                false => released(path, "vm.exe", &version, &new_vm),
+            })
+        };
 
         let (mut child, _, hwnd, _) = start(program);
         let wait = |ms| sleep(Duration::from_millis(ms));
@@ -1511,7 +1790,7 @@ mod windows {
         };
         let mut area: RECT = unsafe { zeroed() };
         unsafe { GetClientRect(hwnd, &mut area) };
-        let right = area.right as isize;
+        let (right, middle) = (area.right as isize, (area.right as isize / 2, area.bottom as isize / 2));
         let settings =
             || std::fs::read_to_string(Path::new(program).with_file_name("settings.txt")).unwrap_or_default();
         let read =
@@ -1520,6 +1799,9 @@ mod windows {
         let slowly = |happened: &dyn Fn() -> bool| (0..8).any(|_| until(happened));
         let open = |line: &&str| line.starts_with("pane\tVM drive\t") && line.contains("\t/");
         let panes = |count: usize| slowly(&|| saved_tabs(program).lines().filter(open).count() == count);
+        // In the menu, below WSL, PowerShell, the other shells and the SSH hosts.
+        let others = other_shells().iter().filter(|(_, path, _)| path.exists()).count();
+        let machines = 38 + 4 + 32 * (3 + others as isize) + 16;
         focus(hwnd);
 
         click(hwnd, 220 + 55, 16);
@@ -1529,22 +1811,65 @@ mod windows {
         post(hwnd, WM_MOUSEMOVE, 0, right - 180, 400);
         (0..7).for_each(|_| wheel(hwnd, -1));
         shot(hwnd, "settings");
-        click(hwnd, right - 180, 290);
-        checks.soon("the machines can be turned on", || settings().contains("vms=true"));
+        // The questions are in the middle of the window, over the terminal.
+        let behind = color(hwnd, middle.0, middle.1);
+        let asked = || until(|| color(hwnd, middle.0, middle.1) != behind);
+        let answered = || until(|| color(hwnd, middle.0, middle.1) == behind);
+        let turn_on = || click(hwnd, right - 180, 366);
+        let on = || settings().contains("vms=true");
+        turn_on();
+        checks.check("it asks for vm.exe first", asked());
+        shot(hwnd, "needs-vm");
+        key(hwnd, '\x1b');
+        checks.check("without it the machines stay off", answered() && !on());
+        shot(hwnd, "still-off");
+        turn_on();
+        key(hwnd, '\n');
+        answered();
+        checks.check("it asks again when the download fails", asked());
+        shot(hwnd, "vm-not-downloaded");
+        checks.check("and nothing is turned on", !on() && !beside.exists());
+        let closed = gate.lock().unwrap();
+        offer(gate.clone());
+        key(hwnd, '\n');
+        answered();
+        shot(hwnd, "downloading-vm");
+        drop(closed);
+        checks.soon("vm.exe is downloaded, and turns the machines on", || on() && beside.is_file());
+        checks.check("then it asks for QEMU", asked());
+        shot(hwnd, "needs-qemu");
+        std::fs::write(format!("{shots}/qemu-other.zip"), "PK").unwrap();
+        click(hwnd, middle.0 + 40, middle.1 + 50);
+        until(|| !asking(child.id()).1.is_null());
+        choose_file(asking(child.id()), &format!("{shots}\\qemu-other.zip"));
+        checks.check("another zip is refused", asked());
+        shot(hwnd, "wrong-qemu");
+        key(hwnd, '\x1b');
+        checks.check("without QEMU the machines stay on", answered() && on());
         shot(hwnd, "settings-with-machines");
         key(hwnd, '\x1b');
 
         click(hwnd, 220 + 55, 16);
         shot(hwnd, "menu");
-        click(hwnd, 220 + 120, 38 + 4 + 32 * 3 + 16);
+        click(hwnd, 220 + 120, machines);
         shot(hwnd, "no-machines");
         click(hwnd, right - 180, 126);
-        "drive".chars().for_each(|c| key(hwnd, c));
+        shot(hwnd, "names-of-a-new-machine");
+        "drive\tme".chars().for_each(|c| key(hwnd, c));
         shot(hwnd, "new-machine");
         key(hwnd, '\n');
+        checks.check("a machine needs QEMU", asked());
+        shot(hwnd, "needs-qemu-again");
+        let closed = gate.lock().unwrap();
+        key(hwnd, '\n');
+        wait(3000);
+        shot(hwnd, "downloading-qemu");
+        drop(closed);
+        until(|| chosen.exists());
         wait(1500);
         shot(hwnd, "starting");
-        let made = panes(1);
+        // The mirror of Ubuntu can be ten times slower than usual.
+        let made = (0..3).any(|_| panes(1));
         checks.check("a new machine has a shell", made);
         shot(hwnd, "started");
         if !made {
@@ -1553,8 +1878,8 @@ mod windows {
             let _ = child.kill();
             return checks.finish();
         }
-        line(hwnd, &format!("uname -n >{}/host; cd /etc", in_wsl(shots)));
-        checks.soon("which is in the machine", || read("host") == "drive");
+        line(hwnd, &format!("echo $(uname -n) $(id -un) >{}/host; cd /etc", in_wsl(shots)));
+        checks.soon("which is in the machine, for the user with that name", || read("host") == "drive me");
         until(|| saved_tabs(program).contains("/etc"));
         chord(hwnd, &[VK_MENU], 'd');
         checks
@@ -1564,7 +1889,7 @@ mod windows {
         shot(hwnd, "files-of-the-machine");
         chord(hwnd, &[VK_CONTROL, VK_SHIFT], 'e');
 
-        line(hwnd, "python3 -m http.server 18080 >/dev/null 2>&1 &");
+        line(hwnd, "python3 -m http.server 18380 >/dev/null 2>&1 &");
         wait(3000);
         // The first machine: what to do with it, the CPUs, its first port, and to add one.
         let (stop, more, less_cpus) = ((right - 180, 162), (right - 80, 162), (right - 235, 206));
@@ -1572,10 +1897,10 @@ mod windows {
         wait(600);
         shot(hwnd, "details");
         click(hwnd, right - 200, 384);
-        "18081:18080".chars().for_each(|c| key(hwnd, c));
+        "18381:18380".chars().for_each(|c| key(hwnd, c));
         shot(hwnd, "new-port");
         key(hwnd, '\n');
-        checks.soon("another port leads to the program", || std::net::TcpStream::connect("127.0.0.1:18081").is_ok());
+        checks.soon("another port leads to the program", || std::net::TcpStream::connect("127.0.0.1:18381").is_ok());
         click(hwnd, less_cpus.0, less_cpus.1);
         shot(hwnd, "other-size");
         click(hwnd, right - 180, 346);
@@ -1598,13 +1923,21 @@ mod windows {
         // As if the computer was switched off.
         let _ = child.kill();
         let _ = child.wait();
+        // And as if the user has a vm.exe of their own.
+        let own = Path::new(program).with_file_name("own");
+        std::fs::create_dir_all(&own).unwrap();
+        let own = own.join("vm.exe");
+        std::fs::copy(&beside, &own).unwrap();
+        let chosen = format!("vm_program={}\n", own.display());
+        let text = settings().replace("vm_program=\n", &chosen);
+        std::fs::write(Path::new(program).with_file_name("settings.txt"), text).unwrap();
         let (child, _, hwnd, _) = start(program);
         focus(hwnd);
         line(hwnd, &format!("echo $PWD $(nproc) >{}/restored", in_wsl(shots)));
         checks.check("a tab in a machine comes back, and starts it", slowly(&|| read("restored") == "/etc 1"));
         click(hwnd, 440 + 55, 16);
         shot(hwnd, "menu-with-a-machine");
-        click(hwnd, 440 + 120, 38 + 4 + 32 * 4 + 16);
+        click(hwnd, 440 + 120, machines + 32);
         wait(300);
         click(hwnd, more.0, more.1);
         wait(600);
@@ -1615,6 +1948,31 @@ mod windows {
         checks.check("a machine can be deleted", slowly(&|| list() == "[]"));
         shot(hwnd, "deleted");
         vm(&["rm", "drive", "--yes"]);
+
+        // Its panes have ended, and any key closes them.
+        until(|| {
+            key(hwnd, '\n');
+            wait(200);
+            !saved_tabs(program).contains("VM drive")
+        });
+        chord(hwnd, &[VK_CONTROL], ',');
+        post(hwnd, WM_MOUSEMOVE, 0, right - 180, 400);
+        (0..7).for_each(|_| wheel(hwnd, -1));
+        shot(hwnd, "own-vm");
+        checks.check("the vm.exe of the user is in use", settings().contains(&chosen));
+        click(hwnd, right - 262, 404);
+        checks.soon("and can be changed for the downloaded one", || settings().contains("vm_program=\n"));
+        wait(600);
+        shot(hwnd, "downloaded-vm");
+        checks.check("one that is gone can be removed", until(|| std::fs::remove_file(&beside).is_ok()));
+        key(hwnd, '\x1b');
+        chord(hwnd, &[VK_CONTROL], ',');
+        wait(600);
+        shot(hwnd, "vm-is-gone");
+        click(hwnd, 220 + 55, 16);
+        click(hwnd, 220 + 120, machines);
+        shot(hwnd, "machines-without-vm");
+        key(hwnd, '\x1b');
         close(child, hwnd);
         checks.finish();
     }
@@ -1643,7 +2001,8 @@ mod windows {
             let mut new = PROCESS_INFORMATION::default();
             let (line, null) = (command.as_mut_ptr(), null_mut());
             CreateProcessW(null_mut(), line, null_mut(), null_mut(), 1, 0, null, null_mut(), &start, &mut new);
-            WaitForSingleObject(new.hProcess, 170_000 + soaking(args).unwrap_or(0) as u32 * 60_000);
+            let longest = if args.get(3).is_some_and(|what| what == "machines") { 900_000 } else { 170_000 };
+            WaitForSingleObject(new.hProcess, longest + soaking(args).unwrap_or(0) as u32 * 60_000);
             GetExitCodeProcess(new.hProcess, &mut code);
             CloseDesktop(desktop);
         }
@@ -1651,13 +2010,18 @@ mod windows {
     }
 
     pub fn run() {
+        if std::env::current_exe().is_ok_and(|program| !program.ends_with("drive.exe")) {
+            return pretend();
+        }
         let args: Vec<String> = std::env::args().collect();
         if std::env::var(MOVED).is_err() {
             move_to_another_desktop(&args);
         }
         let settings = Path::new(&args[1]).with_file_name("settings.txt");
         assert!(!settings.exists(), "{} would be changed", settings.display());
-        std::fs::write(&settings, "update=false\npadding=0\n").expect("no updates while testing");
+        let shell = std::env::var("DRIVE_SHELL").unwrap_or("WSL".into());
+        std::fs::write(&settings, format!("update=false\npadding=0\nshell={shell}\n"))
+            .expect("no updates while testing");
         let group = match args.get(3).map_or("", String::as_str) {
             "features" => Some(features as fn(&str, &str)),
             "copying" => Some(copying as _),
@@ -1667,6 +2031,7 @@ mod windows {
             "closing" => Some(closing as _),
             "files" => Some(files as _),
             "saving" => Some(saving as _),
+            "shells" => Some(shells as _),
             "updating" => Some(updating as _),
             "machines" => Some(machines as _),
             _ => None,
@@ -1763,8 +2128,8 @@ mod windows {
         });
         (0..3).for_each(|_| click(hwnd, right - 52, 138));
         click(hwnd, right - 98, 366);
-        click(hwnd, right - 180, 556);
-        click(hwnd, right - 180, 594);
+        click(hwnd, right - 180, 632);
+        click(hwnd, right - 180, 670);
         sleep(Duration::from_millis(500));
         measure("settings changed", &|| sleep(Duration::from_millis(300)));
         for more in [203, 203, 40] {
@@ -1777,15 +2142,15 @@ mod windows {
         }
         (0..3).for_each(|_| click(hwnd, right - 308, 138));
         click(hwnd, right - 262, 366);
-        click(hwnd, right - 180, 556);
-        click(hwnd, right - 262, 632);
+        click(hwnd, right - 180, 632);
+        click(hwnd, right - 262, 708);
         sleep(Duration::from_millis(300));
         memory("with 10,000 lines");
-        click(hwnd, right - 262, 670);
+        click(hwnd, right - 262, 746);
         // Give "split right" other keys, which are used below.
         unsafe { PostMessageW(hwnd, WM_MOUSEWHEEL, (-240i32 << 16) as usize, 0) };
         sleep(Duration::from_millis(200));
-        click(hwnd, right - 180, 1028 + 122 - 200);
+        click(hwnd, right - 180, 1104 + 122 - 200);
         chord(hwnd, &[VK_CONTROL, VK_MENU], 'q');
         sleep(Duration::from_millis(200));
         unsafe { PostMessageW(hwnd, WM_MOUSEWHEEL, (-120i32 << 16) as usize, 0) };

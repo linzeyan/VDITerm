@@ -15,6 +15,7 @@ mod layout;
 mod links;
 mod panes;
 mod paths;
+mod programs;
 mod pty;
 mod save;
 mod screen;
@@ -116,6 +117,9 @@ enum Then {
     Stop(String),
     Cut(String),
     Delete(String),
+    /// Download vm.exe, or QEMU for it.
+    GetVm,
+    GetQemu,
 }
 
 struct App {
@@ -146,6 +150,8 @@ struct App {
     /// What is open at the right of the window.
     panel: Option<Panel>,
     vms: Vms,
+    /// The shells of `shell::OTHERS` that are there.
+    shells: Vec<Shell>,
     /// The shortcut that gets the next keys pressed.
     recording: Option<usize>,
     next_id: usize,
@@ -193,6 +199,7 @@ impl App {
             settings,
             panel: None,
             vms: Vms::default(),
+            shells: Vec::new(),
             recording: None,
             next_id: 0,
             modifiers: ModifiersState::empty(),
@@ -281,7 +288,8 @@ impl App {
         let (shell, folder) = if self.usable(shell) { (shell, folder) } else { (WSL, "") };
         match Session::spawn(self.next_id, shell, folder, new, size, &self.settings, self.proxy.clone()) {
             Ok(mut session) => {
-                session.drive = self.vms.find(shell.name).map_or(String::new(), |machine| machine.drive.clone());
+                let machine = self.vms.find(shell.name).filter(|_| shell.is_machine());
+                session.drive = machine.map_or(String::new(), |machine| machine.drive.clone());
                 self.sessions.push(session);
             }
             Err(e) => {
@@ -304,6 +312,17 @@ impl App {
         self.tabs.push(Tab { tree: Tree::Pane(id), focus: id, name: String::new() });
         self.select(self.tabs.len() - 1);
         self.focused_mut()
+    }
+
+    /// Start the shell of a pane once more, in its place.
+    fn start_over(&mut self, id: usize) {
+        let Some(old) = self.sessions.iter_mut().find(|s| s.id == id) else { return };
+        let (folder, app) = (old.folder(), self.proxy.clone());
+        match Session::spawn(id, old.shell, &folder, old.new.as_ref(), old.size, &self.settings, app) {
+            Ok(new) => *old = new,
+            Err(e) => alert(&format!("無法啟動 {}：{e}", old.shell.name)),
+        }
+        self.layout();
     }
 
     /// Open the tabs of the last time again. Returns false if there are none.
@@ -504,11 +523,15 @@ impl App {
         (self.recording, self.vms.typing) = (None, None);
         if panel.is_some() {
             self.read_vms();
+            self.find_shells();
         }
         self.layout();
     }
 
     fn change(&mut self, mut settings: Settings) {
+        if !self.has_vm(&mut settings) {
+            return;
+        }
         settings.hide_machines();
         if (settings.scrollback, settings.cursor) != (self.settings.scrollback, self.settings.cursor) {
             self.sessions.iter().for_each(|s| s.apply(&settings));
@@ -617,6 +640,7 @@ impl App {
                 font: &gui.screen.family,
                 panel: self.panel,
                 vms: &self.vms,
+                shells: &self.shells,
                 recording: self.recording,
                 hosts: self.hosts.as_deref(),
                 files: self.files.as_ref().map(|files| (files, content.x as f32 / scale as f32)),
@@ -706,6 +730,7 @@ impl App {
         let action = self.draw();
         if !before && menu(self) {
             self.read_vms();
+            self.find_shells();
         }
         if let Some(gui) = self.gui.as_mut().filter(|gui| !gui.has_icon) {
             gui.has_icon = true;
@@ -726,6 +751,7 @@ impl App {
                 self.repaint_bar();
             }
             Some(Action::Answer(yes)) => self.answer(event_loop, yes),
+            Some(Action::Other) => self.answer_other(),
             Some(Action::Quit) => self.quit(event_loop, false),
             Some(Action::Minimize) => window.into_iter().for_each(|window| window.set_minimized(true)),
             Some(Action::Maximize) => {
@@ -737,6 +763,7 @@ impl App {
             Some(Action::Connect(host)) => self.connect(&host),
             Some(Action::File(what)) => self.on_files(what),
             Some(Action::Open(shell)) => drop(self.open(shell, "")),
+            Some(Action::ChooseShell) => self.choose_shell(),
             Some(Action::Show(panel)) => self.show_panel(panel),
             Some(Action::Vm(order)) => self.on_vms(event_loop, order),
             Some(Action::Update) => self.update(),
@@ -829,6 +856,7 @@ impl App {
             title: format!("要貼上 {} 行嗎？", lines.len()),
             text: format!("這裡會把每一行當成按過 Enter，貼上就立刻執行。\n\n{preview}{more}"),
             yes: "貼上",
+            ..Question::default()
         };
         self.ask(question, Then::Paste(text));
     }
@@ -930,8 +958,8 @@ impl App {
         if let Some(field) = self.vms.typing {
             return self.vms_key(event_loop, field, &event.logical_key, commanding);
         }
-        let Some((id, exited)) = self.focused().map(|s| (s.id, s.exited)) else { return };
-        if exited {
+        let Some((id, exited)) = self.focused().map(|s| (s.id, s.exited && !s.failed)) else { return };
+        if exited && !self.vms.waits(id) {
             return self.close_all(event_loop, &[id]);
         }
         if command.is_some_and(|command| self.run(event_loop, command)) {
@@ -1374,7 +1402,7 @@ impl App {
             _ => ("關閉", ""),
         };
         let text = format!("有 {running} 個程式還在執行，{yes}後會中斷。\n{later}");
-        let question = Question { title: format!("要{what}嗎？"), text, yes };
+        let question = Question { title: format!("要{what}嗎？"), text, yes, ..Question::default() };
         if running == 0 || !self.settings.ask {
             return self.act(event_loop, then);
         }
@@ -1395,7 +1423,19 @@ impl App {
         self.repaint();
         if yes {
             self.act(event_loop, then);
+        } else if matches!(then, Then::GetVm | Then::GetQemu) {
+            self.vms.give_up();
         }
+    }
+
+    /// The user wants the other thing that the question offers.
+    fn answer_other(&mut self) {
+        match self.asking.take() {
+            Some((_, Then::GetVm)) => self.choose_vm(),
+            Some((_, Then::GetQemu)) => self.choose_qemu(),
+            _ => {}
+        }
+        self.repaint();
     }
 
     fn act(&mut self, event_loop: &ActiveEventLoop, then: Then) {
@@ -1410,6 +1450,8 @@ impl App {
             Then::Stop(name) => self.stop_machine(&name, false),
             Then::Cut(name) => self.stop_machine(&name, true),
             Then::Delete(name) => self.delete_machine(&name),
+            Then::GetVm => self.get_vm(),
+            Then::GetQemu => self.get_qemu(),
         }
     }
 
@@ -1496,7 +1538,7 @@ impl App {
             Event::Bell => self.notice(id, State::Blocked),
             Event::PtyWrite(text) => session.write(text.into_bytes()),
             Event::Title(title) => {
-                let title = emoji::split(&title);
+                let title = emoji::split(session.shell.title(&title));
                 if title != session.title {
                     session.title = title;
                     self.repaint_bar();
@@ -1513,7 +1555,8 @@ impl App {
                 (session.exited, session.started) = (true, true);
                 session.code = status.code().map_or(status.to_string(), |code| code.to_string());
                 session.show_end();
-                session.title = format!("已結束：{}", session.title);
+                let what = if session.failed { "無法啟動" } else { "已結束" };
+                session.title = format!("{what}：{}", session.title);
                 self.dirty = true;
                 self.repaint_bar();
             }
@@ -1551,13 +1594,14 @@ impl ApplicationHandler<Message> for App {
         // Always the same font, because the one the user chooses may not have Chinese for the titles.
         let family = fonts::default_family();
         let font = if screen.family == family { None } else { fonts::open(&family, false) };
-        let bar = Bar::new(font.unwrap_or_else(|| screen.font()), window.scale_factor());
+        let bar = Bar::new(font.unwrap_or_else(|| screen.font()));
         self.gui = Some(Gui { window, surface, screen, bar, has_icon: false });
         self.resize();
         self.start_files();
         self.start_updates();
         vms::use_program(&self.settings);
         self.read_vms();
+        self.find_shells();
         if !self.restore() {
             self.open(self.settings.shell, "");
         }
@@ -1585,6 +1629,12 @@ impl ApplicationHandler<Message> for App {
             }
             Message::Notice(id, notice) => self.hear_notice(id, notice),
             Message::Vms(answer) => self.hear_vms(answer),
+            Message::Shells(shells) if shells != self.shells => {
+                self.shells = shells;
+                self.repaint_bar();
+            }
+            Message::Shells(_) => {}
+            Message::Chosen(shell) => self.use_shell(shell),
             Message::Due if self.settings.update => self.update(),
             Message::Due => {}
             Message::Update(state) => {
@@ -1620,7 +1670,7 @@ impl ApplicationHandler<Message> for App {
                     self.follow_shell();
                     // The user may have copied a path of the drive that the machine is for Windows.
                     let drive = self.focused().is_some_and(|s| s.shell.is_machine() && s.drive.is_empty());
-                    if drive || self.panel == Some(Panel::Machines) {
+                    if drive || self.panel.is_some() {
                         self.read_vms();
                     }
                 }
@@ -1629,8 +1679,13 @@ impl ApplicationHandler<Message> for App {
                 self.dirty |= modifiers.state().control_key() != self.modifiers.control_key();
                 self.modifiers = modifiers.state();
             }
-            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => {
-                self.key(event_loop, &event);
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
+                if event.logical_key == Key::Named(NamedKey::Enter) {
+                    links::let_windows_come_to_front();
+                }
+                if event.state == ElementState::Pressed {
+                    self.key(event_loop, &event);
+                }
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
                 self.preedit.clear();

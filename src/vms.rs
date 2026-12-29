@@ -2,7 +2,7 @@
 //! because a machine takes its time.
 
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, Command, Stdio};
 use std::sync::RwLock;
 use std::thread;
@@ -15,13 +15,18 @@ use crate::bar::Question;
 use crate::session::Message;
 use crate::settings::Settings;
 use crate::shell::{Shell, WSL, in_machine, is_name};
-use crate::{App, Then, save, type_into};
+use crate::{App, Then, save, type_into, update};
 
 /// In MB, of a new machine. A smaller one cannot start.
 pub const LEAST_MEMORY: u32 = 512;
 /// In GB, of a new machine.
 pub const LEAST_DISK: u32 = 5;
 pub const LARGEST_DISK: u32 = 1000;
+/// Of a new machine.
+pub const USER: &str = "dev";
+
+/// In the place of the name of a machine, for what is done to vm.exe itself.
+pub const ITSELF: &str = "";
 
 static PROGRAM: RwLock<PathBuf> = RwLock::new(PathBuf::new());
 
@@ -32,12 +37,51 @@ pub fn program() -> PathBuf {
 /// Use the program that the user chose, or the one next to ours.
 pub fn use_program(settings: &Settings) {
     let chosen = PathBuf::from(&settings.vm_program);
-    let beside = || std::env::current_exe().map(|own| own.with_file_name("vm.exe")).unwrap_or_default();
     *PROGRAM.write().unwrap() = if settings.vm_program.is_empty() { beside() } else { chosen };
 }
 
-fn command() -> Command {
-    let mut command = Command::new(program());
+/// The one that VDITerm downloads.
+fn beside() -> PathBuf {
+    std::env::current_exe().map(|own| own.with_file_name("vm.exe")).unwrap_or_default()
+}
+
+/// The version of a vm.exe, if it is there. Empty if it is too old to know that.
+fn version(program: &Path) -> Option<String> {
+    if !program.is_file() {
+        return None;
+    }
+    let out = command(program).arg("version").stdin(Stdio::null()).output();
+    let json: Value = out.ok().and_then(|out| serde_json::from_slice(&out.stdout).ok()).unwrap_or_default();
+    Some(json["version"].as_str().unwrap_or_default().into())
+}
+
+/// Whether vm.exe says that it has no QEMU.
+fn lacks_qemu(json: &str) -> bool {
+    serde_json::from_str::<Value>(json).is_ok_and(|json| json["path"] == "")
+}
+
+/// What vm.exe is told when the user chose this file: the zip itself, or the folder that QEMU is in.
+fn qemu_at(file: &Path) -> &Path {
+    file.parent().filter(|_| !is_zip(file)).unwrap_or(file)
+}
+
+fn is_zip(file: &Path) -> bool {
+    file.extension().is_some_and(|end| end.eq_ignore_ascii_case("zip"))
+}
+
+/// Why there is still no QEMU, after `vm qemu` with this.
+fn no_qemu(notice: &Notice, told: &str) -> Option<String> {
+    let first = notice.text.lines().next().unwrap_or_default();
+    match told {
+        _ if notice.code != "qemu" => notice.say(ITSELF),
+        "download" => Some(format!("下載 QEMU 失敗：{first}")),
+        _ if is_zip(Path::new(told)) => Some("這個 zip 壞了，或不是從 vm 的發行版下載的那一份".into()),
+        _ => Some(format!("這個資料夾的 QEMU 不能用： {first}")),
+    }
+}
+
+fn command(program: &Path) -> Command {
+    let mut command = Command::new(program);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(
         &mut command,
@@ -49,7 +93,7 @@ fn command() -> Command {
 
 /// To run a program in a machine that is on. It does not start the machine.
 pub fn run(machine: &str, args: &[&str]) -> Command {
-    let mut command = command();
+    let mut command = command(&program());
     command.args(["run", machine]).args(args);
     command
 }
@@ -57,7 +101,7 @@ pub fn run(machine: &str, args: &[&str]) -> Command {
 /// Starts the machine, and makes it first if it is new. Does not say yet what to run there.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn shell(machine: &str, folder: &str, new: Option<&New>) -> Command {
-    let mut command = command();
+    let mut command = command(&program());
     match new {
         Some(new) => command.args(new.args()),
         None => command.args(["shell", machine]),
@@ -161,6 +205,8 @@ fn ports(json: &str) -> Option<Vec<Port>> {
 
 /// The code of an error that is not a notice.
 const FOREIGN: &str = "foreign";
+/// The code of an error that the user can solve by getting QEMU.
+const NO_QEMU: &str = "no qemu";
 
 /// A line that vm.exe writes while it works.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -191,6 +237,7 @@ impl Notice {
     pub fn say(&self, machine: &str) -> Option<String> {
         let first = self.text.lines().next().unwrap_or_default();
         Some(match (self.event.as_str(), self.code.as_str()) {
+            ("downloading", "qemu") => format!("正在下載 QEMU… {}%", self.percent),
             ("downloading", _) => format!("正在下載 Ubuntu… {}%", self.percent),
             ("starting", _) => format!("正在啟動 {machine}…"),
             ("hangs", _) => format!("{machine} 啟動到一半卡住，正在重新啟動…"),
@@ -202,9 +249,12 @@ impl Notice {
                 format!("Windows 剩下的記憶體不夠開 {machine}。先關掉一些程式，或把它的記憶體調小")
             }
             ("error", "disk full") => format!("C 槽滿了，{machine} 先停住。清出空間後它會自己繼續"),
+            ("error", "user") => "Ubuntu 自己已經有這個使用者名稱，請換一個".into(),
             ("error", "missing") => format!("沒有 {machine} 這台虛擬機"),
             ("error", "exists") => format!("已經有 {machine} 這台虛擬機"),
             ("error", "busy") => format!("別的 vm 指令一直在用 {machine}"),
+            ("error", NO_QEMU) => "還沒有 QEMU".into(),
+            ("error", "qemu") => format!("QEMU 沒有準備好：{first}"),
             ("error", "download") => format!("下載 Ubuntu 失敗：{first}"),
             ("error", "init") => format!("初始化腳本失敗，{machine} 還留著：{first}"),
             ("error", "interrupted") => format!("{machine} 還沒開好就被關掉了"),
@@ -231,7 +281,7 @@ fn ask(args: &[String], hear: impl Fn(Notice)) -> Result<String, Notice> {
     if !program.is_file() {
         return Err(error("找不到 vm.exe".into()));
     }
-    let child = command().args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let child = command(&program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = child.map_err(|e| error(format!("無法執行 {}：{e}", program.display())))?;
     let mut failure = None;
     for line in child.stderr.take().into_iter().flat_map(|from| BufReader::new(from).lines()).map_while(Result::ok) {
@@ -250,21 +300,38 @@ fn ask(args: &[String], hear: impl Fn(Notice)) -> Result<String, Notice> {
 
 /// What the threads tell the window.
 pub enum Answer {
-    Machines(Result<Vec<Machine>, String>),
+    /// The version of the vm.exe next to ours, and what the one in use says.
+    Machines(Option<String>, Result<Vec<Machine>, String>),
     Ports(String, Result<Vec<Port>, String>),
     /// How far it is with a machine.
     Working(String, String),
-    /// It is done with a machine.
-    Done(String, Result<(), Notice>),
-    /// The user chose vm.exe, or the script for a new machine.
+    /// It is done with a machine. The last is how to try that again.
+    Done(String, Result<(), Notice>, Later),
+    /// How the download of vm.exe ended, and what was set when it began: whether to have machines, and with which.
+    Downloaded(Result<(), String>, (bool, String)),
+    NoQemu,
+    /// The user chose vm.exe, the script for a new machine, or QEMU and what is waiting for that.
     Program(PathBuf),
     Script(PathBuf),
+    Qemu(PathBuf, Vec<Later>),
+}
+
+/// What to do again when there is QEMU.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Later {
+    /// Start the shell of this pane.
+    Pane(usize),
+    /// Let vm.exe do something with a machine: its name, what to say meanwhile, and the arguments.
+    Work(String, String, Vec<String>),
 }
 
 /// A machine that is not there yet.
 #[derive(Clone, Debug, PartialEq)]
 pub struct New {
+    /// Empty for the one that `Vms::free_name` proposes.
     pub name: String,
+    /// Empty for `USER`.
+    pub user: String,
     pub size: Size,
     /// Sets it up. Empty for none.
     pub script: String,
@@ -272,7 +339,8 @@ pub struct New {
 
 impl Default for New {
     fn default() -> Self {
-        Self { name: String::new(), size: Size { cpus: 2, memory: 2048, disk: 20 }, script: String::new() }
+        let size = Size { cpus: 2, memory: 2048, disk: 20 };
+        Self { name: String::new(), user: String::new(), size, script: String::new() }
     }
 }
 
@@ -280,7 +348,9 @@ impl New {
     #[cfg_attr(not(windows), allow(dead_code))]
     fn args(&self) -> Vec<String> {
         let script = (!self.script.is_empty()).then(|| ["--init".into(), self.script.clone()]);
-        let start = ["new".into(), self.name.clone()].into_iter().chain(self.size.args());
+        let user = if self.user.is_empty() { USER } else { &self.user };
+        let names = ["new", &self.name, "--user", user].map(String::from);
+        let start = names.into_iter().chain(self.size.args());
         start.chain(script.into_iter().flatten()).chain(["--".into()]).collect()
     }
 }
@@ -289,6 +359,7 @@ impl New {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Field {
     Name,
+    User,
     Port,
 }
 
@@ -298,6 +369,8 @@ pub enum Order {
     Refresh,
     /// Choose where vm.exe is.
     Program,
+    /// Use the vm.exe next to ours, and download it first if it is not there.
+    Download,
     /// Open a tab in a machine.
     Open(String),
     /// Show more about a machine, or less.
@@ -321,6 +394,8 @@ pub enum Order {
 /// What is known about the machines, and what the user is doing with them.
 #[derive(Default)]
 pub struct Vms {
+    /// The version of the vm.exe next to ours, if there is one.
+    pub downloaded: Option<String>,
     /// None until vm.exe has answered.
     pub machines: Option<Vec<Machine>>,
     /// Why they are not known.
@@ -336,9 +411,16 @@ pub struct Vms {
     pub port: String,
     pub new: Option<New>,
     pub typing: Option<Field>,
+    /// What could not be done without QEMU.
+    waiting: Vec<Later>,
 }
 
 impl Vms {
+    /// Whether this pane goes on as soon as there is QEMU.
+    pub fn waits(&self, pane: usize) -> bool {
+        self.work(ITSELF).is_some() && self.waiting.contains(&Later::Pane(pane))
+    }
+
     pub fn list(&self) -> &[Machine] {
         self.machines.as_deref().unwrap_or_default()
     }
@@ -351,11 +433,39 @@ impl Vms {
         self.work.iter().find(|(machine, _)| machine == name).map(|(_, text)| text.as_str())
     }
 
+    /// The user does not want vm.exe or QEMU now, and knows what went wrong with them.
+    pub fn give_up(&mut self) {
+        self.waiting.clear();
+        self.failed.take_if(|(name, _)| name == ITSELF);
+    }
+
+    fn begin(&mut self, name: &str, what: &str) {
+        self.work.retain(|(machine, _)| machine != name);
+        self.work.push((name.into(), what.into()));
+        self.failed = None;
+    }
+
     pub fn field(&mut self) -> Option<&mut String> {
         match self.typing? {
             Field::Name => self.new.as_mut().map(|new| &mut new.name),
+            Field::User => self.new.as_mut().map(|new| &mut new.user),
             Field::Port => Some(&mut self.port),
         }
+    }
+
+    /// The name of a new machine if the user does not give it one.
+    pub fn free_name(&self) -> String {
+        let names = std::iter::once("ubuntu".into()).chain((2..).map(|number| format!("ubuntu-{number}")));
+        names.into_iter().find(|name| self.find(name).is_none()).unwrap_or_default()
+    }
+
+    /// What is wrong with the name of the user of the new machine.
+    pub fn user_problem(&self) -> Option<&'static str> {
+        let name = self.new.as_ref()?.user.as_str();
+        let inside = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-';
+        let right =
+            name.len() <= 32 && name.chars().all(inside) && !name.starts_with(|c: char| c == '-' || c.is_ascii_digit());
+        (!right).then_some("只能用小寫英文、數字、「_」和「-」，最多 32 個字，開頭要是英文或「_」")
     }
 
     /// What is wrong with the name of the new machine.
@@ -399,7 +509,8 @@ impl App {
         self.vms_thread(move |tell| {
             const OLD: &str = "這個 vm.exe 不能用，可能是舊的版本";
             let all = ask(&["ls".into()], drop).map_err(|e| if e.code == FOREIGN { OLD.into() } else { e.text });
-            tell(Answer::Machines(all.and_then(|json| machines(&json).ok_or_else(|| OLD.into()))));
+            let all = all.and_then(|json| machines(&json).ok_or_else(|| OLD.into()));
+            tell(Answer::Machines(version(&beside()), all));
             if let Some(name) = shown {
                 let all = ask(&["port".into(), name.clone()], drop).map_err(|e| e.say(&name).unwrap_or_default());
                 tell(Answer::Ports(name, all.map(|json| ports(&json).unwrap_or_default())));
@@ -409,10 +520,8 @@ impl App {
 
     /// Let vm.exe do something with a machine, and say meanwhile what that is.
     fn work_on(&mut self, name: &str, what: &str, args: Vec<String>) {
-        self.vms.work.retain(|(machine, _)| machine != name);
-        self.vms.work.push((name.into(), what.into()));
-        self.vms.failed = None;
-        let name = String::from(name);
+        self.vms.begin(name, what);
+        let (name, again) = (String::from(name), Later::Work(name.into(), what.into(), args.clone()));
         self.vms_thread(move |tell| {
             let hear = |notice: Notice| {
                 if let Some(text) = notice.say(&name) {
@@ -420,7 +529,7 @@ impl App {
                 }
             };
             let done = ask(&args, hear);
-            tell(Answer::Done(name.clone(), done.map(drop)));
+            tell(Answer::Done(name.clone(), done.map(drop), again));
         });
         self.repaint_bar();
     }
@@ -435,13 +544,123 @@ impl App {
         use_program(&self.settings);
         self.vms = Vms::default();
         self.read_vms();
+        if self.settings.vms {
+            self.vms_thread(|tell| {
+                if ask(&["qemu".into()], drop).is_ok_and(|json| lacks_qemu(&json)) {
+                    tell(Answer::NoQemu);
+                }
+            });
+        }
+    }
+
+    /// Whether these settings can be used now. If the user wants machines and there is no vm.exe, ask for that first.
+    pub fn has_vm(&mut self, settings: &mut Settings) -> bool {
+        if !settings.vms || self.settings.vms || Path::new(&settings.vm_program).is_file() {
+            return true;
+        }
+        settings.vm_program.clear();
+        let there = beside().is_file();
+        if !there {
+            self.ask_for_vm(String::new());
+        }
+        there
+    }
+
+    fn ask_for_vm(&mut self, problem: String) {
+        let question = Question {
+            title: "需要 vm.exe 才能使用虛擬機".into(),
+            text: "下載的會放在 VDITerm 的資料夾，不用安裝。\n電腦裡已經有的話，也可以自己選。".into(),
+            yes: "下載 vm.exe",
+            other: Some("設定 vm.exe 路徑"),
+            problem,
+        };
+        self.ask(question, Then::GetVm);
+    }
+
+    pub fn choose_vm(&mut self) {
+        self.choose_file("選擇 vm.exe", "vm.exe\0vm*.exe\0", Answer::Program);
+    }
+
+    /// Download the vm.exe that is next to ours, and use it.
+    pub fn get_vm(&mut self) {
+        let before = (self.settings.vms, self.settings.vm_program.clone());
+        self.vms.begin(ITSELF, "正在下載 vm.exe…");
+        self.vms_thread(move |tell| tell(Answer::Downloaded(update::get_vm(), before)));
+        self.repaint_bar();
+    }
+
+    /// Ask for QEMU, unless the user is already busy with that or with another question.
+    fn ask_for_qemu(&mut self, problem: String) {
+        match self.asking {
+            Some((_, Then::GetQemu)) => {}
+            _ if self.vms.work(ITSELF).is_some() => {}
+            Some(_) => self.vms.waiting.clear(),
+            None => {
+                let question = Question {
+                    title: "需要 QEMU 才能使用虛擬機".into(),
+                    text: "下載約 48 MB，不用安裝，只需要做一次。\n電腦裡已經有的話，也可以自己選。".into(),
+                    yes: "下載",
+                    other: Some("設定路徑"),
+                    problem,
+                };
+                self.ask(question, Then::GetQemu);
+            }
+        }
+    }
+
+    pub fn get_qemu(&mut self) {
+        self.set_qemu("正在下載 QEMU…", "download".into());
+    }
+
+    fn set_qemu(&mut self, what: &str, how: String) {
+        self.work_on(ITSELF, what, vec!["qemu".into(), how]);
+        self.tell_waiting(what);
+    }
+
+    pub fn choose_qemu(&mut self) {
+        let waiting = std::mem::take(&mut self.vms.waiting);
+        let kinds = "QEMU\0qemu-system-x86_64.exe;qemu*.zip\0";
+        self.choose_file("選擇 qemu-system-x86_64.exe，或下載好的 zip", kinds, |path| {
+            Answer::Qemu(path, waiting)
+        });
+    }
+
+    /// Say in the panes that wait for QEMU how far it is.
+    fn tell_waiting(&mut self, text: &str) {
+        for session in self.sessions.iter_mut().filter(|s| self.vms.waiting.contains(&Later::Pane(s.id))) {
+            (session.view.note, session.title) = (Some(text.into()), session.shell.name.into());
+        }
+        self.dirty = true;
+    }
+
+    /// Getting QEMU ended. Go on with what needed it, or say in the panes why they cannot.
+    fn qemu_done(&mut self, problem: Option<String>) {
+        if let Some(problem) = problem {
+            for session in self.sessions.iter_mut().filter(|s| self.vms.waiting.contains(&Later::Pane(s.id))) {
+                session.problem = Some(problem.clone());
+                session.title = format!("已結束：{}", session.title);
+                session.show_end();
+            }
+            self.vms.failed = Some((ITSELF.into(), problem.clone()));
+            return self.ask_for_qemu(problem);
+        }
+        for later in std::mem::take(&mut self.vms.waiting) {
+            match later {
+                Later::Pane(id) => self.start_over(id),
+                Later::Work(name, what, args) => self.work_on(&name, &what, args),
+            }
+        }
     }
 
     pub fn on_vms(&mut self, event_loop: &ActiveEventLoop, order: Order) {
         let vms = &mut self.vms;
         match order {
             Order::Refresh => self.read_vms(),
-            Order::Program => self.choose_file("選擇 vm.exe", "vm.exe\0vm*.exe\0", Answer::Program),
+            Order::Program => self.choose_vm(),
+            Order::Download if beside().is_file() => {
+                self.change(Settings { vm_program: String::new(), ..self.settings.clone() });
+            }
+            Order::Download => self.get_vm(),
             Order::Open(name) => drop(self.open(Shell::machine(&name), "")),
             Order::Show(name) => {
                 let open = vms.shown.as_ref() != Some(&name);
@@ -459,7 +678,7 @@ impl App {
             Order::Delete(name) => {
                 let title = format!("要刪除 {name} 嗎？");
                 let text = "虛擬機和裡面所有的檔案都會刪掉，沒有辦法復原。".into();
-                self.ask(Question { title, text, yes: "刪除" }, Then::Delete(name));
+                self.ask(Question { title, text, yes: "刪除", ..Question::default() }, Then::Delete(name));
             }
             Order::Think(size) => vms.size = Some(size),
             Order::Resize => {
@@ -469,7 +688,8 @@ impl App {
                 }
             }
             Order::Plan(new) => {
-                vms.typing = new.is_some().then_some(Field::Name);
+                let typing = vms.typing.filter(|&field| field == Field::User).unwrap_or(Field::Name);
+                vms.typing = new.is_some().then_some(typing);
                 vms.new = new;
             }
             Order::Script => self.choose_file("選擇初始化腳本", "bash 腳本\0*.sh\0所有檔案\0*.*\0", Answer::Script),
@@ -491,7 +711,12 @@ impl App {
         self.repaint_bar();
     }
 
-    fn choose_file(&self, title: &'static str, kinds: &'static str, answer: fn(PathBuf) -> Answer) {
+    fn choose_file(
+        &self,
+        title: &'static str,
+        kinds: &'static str,
+        answer: impl FnOnce(PathBuf) -> Answer + Send + 'static,
+    ) {
         if let Some(gui) = &self.gui {
             let app = self.proxy.clone();
             save::choose(&gui.window, title, kinds, move |path| drop(app.send_event(Message::Vms(answer(path)))));
@@ -501,7 +726,7 @@ impl App {
     fn ask_to_cut(&mut self, name: String) {
         let title = format!("要強制關掉 {name} 嗎？");
         let text = "像直接拔掉電源，裡面還沒存的東西會不見。".into();
-        self.ask(Question { title, text, yes: "強制關機" }, Then::Cut(name));
+        self.ask(Question { title, text, yes: "強制關機", ..Question::default() }, Then::Cut(name));
     }
 
     pub fn stop_machine(&mut self, name: &str, cut: bool) {
@@ -515,9 +740,12 @@ impl App {
 
     /// Make the new machine in a tab of its own, which shows how far it is and then has a shell in it.
     fn make(&mut self) {
-        let Some(new) = self.vms.new.clone() else { return };
-        if new.name.is_empty() || self.vms.name_problem().is_some() {
+        let Some(mut new) = self.vms.new.clone() else { return };
+        if self.vms.name_problem().or(self.vms.user_problem()).is_some() {
             return;
+        }
+        if new.name.is_empty() {
+            new.name = self.vms.free_name();
         }
         (self.vms.new, self.vms.typing) = (None, None);
         self.open_new(Shell::machine(&new.name), "", Some(&new));
@@ -525,9 +753,11 @@ impl App {
 
     pub fn vms_key(&mut self, event_loop: &ActiveEventLoop, field: Field, key: &Key, command: bool) {
         match (key, field) {
-            (Key::Named(NamedKey::Escape), Field::Name) => self.on_vms(event_loop, Order::Plan(None)),
+            (Key::Named(NamedKey::Escape), Field::Name | Field::User) => self.on_vms(event_loop, Order::Plan(None)),
             (Key::Named(NamedKey::Escape), Field::Port) => self.on_vms(event_loop, Order::Type(None)),
-            (Key::Named(NamedKey::Enter), Field::Name) => self.on_vms(event_loop, Order::Make),
+            (Key::Named(NamedKey::Enter), Field::Name | Field::User) => self.on_vms(event_loop, Order::Make),
+            (Key::Named(NamedKey::Tab), Field::Name) => self.vms.typing = Some(Field::User),
+            (Key::Named(NamedKey::Tab), Field::User) => self.vms.typing = Some(Field::Name),
             (Key::Named(NamedKey::Enter), Field::Port) => self.on_vms(event_loop, Order::AddPort),
             _ => self.vms.field().into_iter().for_each(|text| type_into(text, key, command)),
         }
@@ -541,6 +771,10 @@ impl App {
         if notice.failed() {
             session.problem = text;
             session.show_end();
+            if notice.code == NO_QEMU {
+                self.vms.waiting.push(Later::Pane(id));
+                self.ask_for_qemu(String::new());
+            }
         } else if notice.event == "warning" {
             self.vms.failed = Some(session.shell.name.into()).zip(text);
         } else if text.is_some() && !session.started {
@@ -554,7 +788,8 @@ impl App {
 
     pub fn hear_vms(&mut self, answer: Answer) {
         match answer {
-            Answer::Machines(Ok(all)) => {
+            Answer::Machines(downloaded, Ok(all)) => {
+                self.vms.downloaded = downloaded;
                 for session in self.sessions.iter_mut().filter(|s| s.shell.is_machine()) {
                     let machine = all.iter().find(|machine| machine.name == session.shell.name);
                     session.drive = machine.map_or(String::new(), |machine| machine.drive.clone());
@@ -568,23 +803,60 @@ impl App {
                     self.change(Settings { shell, ..self.settings.clone() });
                 }
             }
-            Answer::Machines(Err(problem)) => (self.vms.machines, self.vms.problem) = (None, Some(problem)),
+            Answer::Machines(downloaded, Err(problem)) => {
+                self.vms.downloaded = downloaded;
+                (self.vms.machines, self.vms.problem) = (None, Some(problem));
+            }
             Answer::Ports(name, ports) if self.vms.shown.as_ref() == Some(&name) => match ports {
                 Ok(ports) => self.vms.ports = Some(ports),
                 Err(problem) => self.vms.failed = Some((name, problem)),
             },
             Answer::Ports(..) => {}
             Answer::Working(name, text) => {
+                if name == ITSELF {
+                    self.tell_waiting(&text);
+                }
                 self.vms
                     .work
                     .iter_mut()
                     .filter(|(machine, _)| *machine == name)
                     .for_each(|(_, now)| *now = text.clone());
             }
-            Answer::Done(name, done) => {
+            // The user turned the machines off meanwhile.
+            Answer::Done(..) | Answer::NoQemu if !self.settings.vms => {}
+            Answer::NoQemu => self.ask_for_qemu(String::new()),
+            Answer::Downloaded(done, before) => {
+                self.vms.work.retain(|(machine, _)| machine != ITSELF);
+                let now = (self.settings.vms, self.settings.vm_program.clone());
+                match done {
+                    Err(why) => {
+                        self.vms.failed = Some((ITSELF.into(), format!("下載 vm.exe 失敗：{why}")));
+                        if self.asking.is_none() {
+                            self.ask_for_vm(format!("下載失敗：{why}"));
+                        }
+                    }
+                    Ok(()) if now != before => self.read_vms(),
+                    Ok(()) if now == (true, String::new()) => self.vms_changed(),
+                    Ok(()) => {
+                        let settings = self.settings.clone();
+                        self.change(Settings { vms: true, vm_program: String::new(), ..settings });
+                    }
+                }
+            }
+            Answer::Done(name, done, Later::Work(_, _, args)) if name == ITSELF => {
+                self.vms.work.retain(|(machine, _)| *machine != name);
+                self.qemu_done(done.err().and_then(|notice| no_qemu(&notice, args.last()?)));
+                self.read_vms();
+            }
+            Answer::Done(name, done, again) => {
                 self.vms.work.retain(|(machine, _)| *machine != name);
                 match done {
                     Err(notice) if notice.code == "still on" => self.ask_to_cut(name),
+                    Err(notice) if notice.code == NO_QEMU => {
+                        self.vms.failed = Some(name.clone()).zip(notice.say(&name));
+                        self.vms.waiting.push(again);
+                        self.ask_for_qemu(String::new());
+                    }
                     Err(notice) => self.vms.failed = Some(name.clone()).zip(notice.say(&name)),
                     Ok(()) => {}
                 }
@@ -592,7 +864,11 @@ impl App {
             }
             Answer::Program(path) => {
                 let vm_program = path.to_string_lossy().into_owned();
-                self.change(Settings { vm_program, ..self.settings.clone() });
+                self.change(Settings { vms: true, vm_program, ..self.settings.clone() });
+            }
+            Answer::Qemu(path, waiting) => {
+                self.vms.waiting = waiting;
+                self.set_qemu("正在檢查選的 QEMU…", qemu_at(&path).to_string_lossy().into_owned());
             }
             Answer::Script(path) => {
                 if let Some(new) = &mut self.vms.new {
@@ -645,12 +921,90 @@ mod tests {
     #[test]
     fn a_notice_says_what_matters_to_the_user() {
         let say = |line: &str| Notice::read(line).say("dev");
-        assert_eq!(say(r#"{"event":"downloading","percent":43,"text":"x"}"#).as_deref(), Some("正在下載 Ubuntu… 43%"));
+        let downloading = |code: &str| say(&format!(r#"{{"event":"downloading","code":"{code}","percent":43}}"#));
+        assert_eq!(downloading("ubuntu").as_deref(), Some("正在下載 Ubuntu… 43%"));
+        assert_eq!(downloading("qemu").as_deref(), Some("正在下載 QEMU… 43%"));
+        let failed = |code: &str| say(&format!(r#"{{"event":"error","code":"{code}","text":"no network\nx"}}"#));
+        assert_eq!(failed("download").as_deref(), Some("下載 Ubuntu 失敗：no network"));
+        assert_eq!(failed("qemu").as_deref(), Some("QEMU 沒有準備好：no network"));
+        assert_eq!(failed("no qemu").as_deref(), Some("還沒有 QEMU"));
         assert_eq!(say(r#"{"event":"ready","text":"dev is ready"}"#), None);
         assert!(say(r#"{"event":"error","code":"memory","text":"x"}"#).unwrap().contains("記憶體不夠"));
         assert_eq!(say(r#"{"event":"error","text":"one\ntwo"}"#).as_deref(), Some("one"));
         let other = Notice::read("ssh: something");
         assert_eq!((other.failed(), other.say("dev").as_deref()), (true, Some("ssh: something")));
+    }
+
+    #[test]
+    fn qemu_is_only_asked_for_if_vm_says_that_it_has_none() {
+        assert!(lacks_qemu(r#"{"path":""}"#));
+        for other in [r#"{"path":"C:\\qemu"}"#, "{}", "", "unknown command"] {
+            assert!(!lacks_qemu(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_user_is_told_what_is_wrong_with_their_qemu() {
+        let notice = |code: &str| Notice {
+            code: code.into(),
+            text: "it has no qemu-img.exe\nx".into(),
+            ..Notice::read(r#"{"event":"error"}"#)
+        };
+        let said = |told: &str| no_qemu(&notice("qemu"), told).unwrap();
+        assert_eq!(said("download"), "下載 QEMU 失敗：it has no qemu-img.exe");
+        assert!(said("other.ZIP").contains("zip 壞了") && !said("other.ZIP").contains("qemu-img"));
+        assert!(said("my qemu").contains("資料夾") && said("my qemu").ends_with("qemu-img.exe"));
+        assert_eq!(no_qemu(&notice("other"), "download").as_deref(), Some("it has no qemu-img.exe"));
+    }
+
+    #[test]
+    fn what_went_wrong_is_gone_when_the_user_gives_up() {
+        for (name, stays) in [(ITSELF, false), ("dev", true)] {
+            let mut vms = Vms { waiting: vec![Later::Pane(3)], ..Vms::default() };
+            vms.failed = Some((name.into(), "下載失敗".into()));
+            vms.give_up();
+            assert_eq!((vms.waiting.len(), vms.failed.is_some()), (0, stays), "{name}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn qemu_is_the_folder_of_its_program_or_a_zip() {
+        for (chosen, told) in [
+            (r"C:\my qemu\qemu-system-x86_64.exe", r"C:\my qemu"),
+            (r"D:\qemu-11.2.0-1-windows-amd64.zip", r"D:\qemu-11.2.0-1-windows-amd64.zip"),
+            (r"D:\QEMU.ZIP", r"D:\QEMU.ZIP"),
+        ] {
+            assert_eq!(qemu_at(Path::new(chosen)), Path::new(told));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_vm_says_its_version_unless_it_is_too_old() {
+        let folder = std::env::temp_dir().join(format!("vditerm-versions-{}", std::process::id()));
+        let program = |name: &str, does: &str| {
+            let path = folder.join(name);
+            // Not written by this program: another test could start something while it is still open for that, and then
+            // it cannot be run.
+            let make = r#"mkdir -p "${1%/*}"; printf '#!/bin/sh\n%s\n' "$2" >"$1"; chmod +x "$1""#;
+            let made = Command::new("sh").args(["-c", make, "sh"]).arg(&path).arg(does).status();
+            assert!(made.unwrap().success());
+            version(&path)
+        };
+        let new = r#"[ "$*" = "--json version" ] && echo '{"version":"0.2.0"}'"#;
+        assert_eq!(program("new", new).as_deref(), Some("0.2.0"));
+        assert_eq!(program("old", "echo usage >&2; exit 2").as_deref(), Some(""));
+        assert_eq!(version(&folder.join("none")), None);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_pane_waits_only_while_qemu_is_on_its_way() {
+        let mut vms = Vms { waiting: vec![Later::Pane(3)], ..Vms::default() };
+        assert!(!vms.waits(3), "the user can close it");
+        vms.work = vec![(ITSELF.into(), "正在下載 QEMU… 1%".into())];
+        assert!(vms.waits(3) && !vms.waits(4));
     }
 
     #[test]
@@ -665,11 +1019,30 @@ mod tests {
     }
 
     #[test]
+    fn a_new_machine_is_called_ubuntu_or_the_next_number() {
+        let mut vms = Vms::default();
+        for expected in ["ubuntu", "ubuntu-2", "ubuntu-3"] {
+            assert_eq!(vms.free_name(), expected);
+            let size = New::default().size;
+            let new = Machine {
+                name: expected.into(),
+                power: Power::Off,
+                size,
+                used: 1.0,
+                drive: String::new(),
+                resized: false,
+            };
+            vms.machines.get_or_insert_default().push(new);
+        }
+    }
+
+    #[test]
     fn a_new_machine_is_made_with_its_sizes_and_script() {
         let size = Size { cpus: 4, memory: 1536, disk: 30 };
-        let mut new = New { name: "dev".into(), size, script: String::new() };
-        assert_eq!(new.args().join(" "), "new dev --cpu 4 --mem 1536M --disk 30G --");
-        new.script = r"C:\my script.sh".into();
-        assert_eq!(new.args()[8..], ["--init", r"C:\my script.sh", "--"]);
+        let mut new = New { name: "work".into(), size, ..New::default() };
+        assert_eq!(new.args().join(" "), "new work --user dev --cpu 4 --mem 1536M --disk 30G --");
+        (new.user, new.script) = ("me".into(), r"C:\my script.sh".into());
+        assert_eq!(new.args()[2..4], ["--user", "me"]);
+        assert_eq!(new.args()[10..], ["--init", r"C:\my script.sh", "--"]);
     }
 }

@@ -358,11 +358,13 @@ impl App {
             Do::Follow => files.rejoin(),
             Do::Edit => files.typing = Some(files.root.clone()),
             Do::Copy(path) => set_clipboard(path),
-            Do::Insert(path) => self.send(|s| keys::paste(&(paths::quoted(&path, s.shell) + " "), s.mode())),
+            Do::Insert(path) => self.send(|s| keys::paste(&(paths::typed(&path, s.shell, &s.drive) + " "), s.mode())),
             Do::Enter(path) => {
                 if let Some(session) = self.focused_mut().filter(|s| !s.busy()) {
                     session.follow();
-                    session.write(format!("cd {}\r", paths::quoted(&path, shell)).into_bytes());
+                    let to_drive = if shell.is_cmd() { "/d " } else { "" };
+                    let path = paths::typed(&path, shell, &session.drive);
+                    session.write(format!("cd {to_drive}{path}\r").into_bytes());
                 }
             }
             Do::Tab(path) => drop(self.open(shell, &path)),

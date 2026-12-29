@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
@@ -13,12 +14,33 @@ use crate::App;
 use crate::session::Message;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Can be changed when building, to try an update without GitHub.
-const RELEASES: &str = match option_env!("VDITERM_RELEASES") {
-    Some(releases) => releases,
-    None => "https://github.com/linzeyan/VDITerm/releases",
+
+/// A program in our folder, and where its releases are. That can be changed when building, to try it without GitHub.
+#[derive(Clone, Copy)]
+struct Product {
+    program: &'static str,
+    /// What its files in a release start with.
+    name: &'static str,
+    releases: &'static str,
+}
+
+const VDITERM: Product = Product {
+    program: "VDITerm.exe",
+    name: "vditerm",
+    releases: match option_env!("VDITERM_RELEASES") {
+        Some(releases) => releases,
+        None => "https://github.com/linzeyan/VDITerm/releases",
+    },
 };
-const PROGRAM: &str = "VDITerm.exe";
+/// Only for the first time. It updates itself after that.
+const VM: Product = Product {
+    program: "vm.exe",
+    name: "vm",
+    releases: match option_env!("VM_RELEASES") {
+        Some(releases) => releases,
+        None => "https://github.com/linzeyan/vm/releases",
+    },
+};
 /// The window comes first.
 const FIRST: Duration = Duration::from_secs(10);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -79,7 +101,7 @@ impl App {
         let app = self.proxy.clone();
         thread::spawn(move || {
             let state = folder().ok_or("找不到程式的資料夾".into());
-            let state = state.and_then(|folder| update(RELEASES, &folder, VERSION, install));
+            let state = state.and_then(|folder| update(VDITERM, &folder, VERSION, install));
             let _ = app.send_event(Message::Update(state.unwrap_or_else(State::Failed)));
         });
         self.repaint_bar();
@@ -90,11 +112,25 @@ fn folder() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.into())
 }
 
-/// Compare the newest release with the version `now` in this folder. A program that is running goes on as it is.
-fn update(releases: &str, folder: &Path, now: &str, install: bool) -> Result<State, String> {
-    let _only = system::lock(folder)?;
+/// Put vm.exe in our folder. Takes as long as the download.
+pub fn get_vm() -> Result<(), String> {
+    update(VM, &folder().ok_or("找不到程式的資料夾")?, "", true).map(drop)
+}
+
+/// Only one thread at a time changes the folder. Those of this window wait, another window has to try again.
+fn lock(folder: &Path) -> Result<(File, MutexGuard<'static, ()>), String> {
+    static OURS: Mutex<()> = Mutex::new(());
+    let ours = OURS.lock().unwrap();
+    Ok((system::lock(folder)?, ours))
+}
+
+/// Compare the newest release with the version `now` in this folder, which is empty if the program is not there. A
+/// program that is running goes on as it is.
+fn update(product: Product, folder: &Path, now: &str, install: bool) -> Result<State, String> {
+    let Product { program, name, releases } = product;
+    let _only = lock(folder)?;
     let list = system::fetch(&format!("{releases}/latest/download/latest.txt"))?;
-    let (newest, sum) = parse(&String::from_utf8_lossy(&list)).ok_or("發行版的 latest.txt 不完整")?;
+    let (newest, sum) = parse(program, &String::from_utf8_lossy(&list)).ok_or("發行版的 latest.txt 不完整")?;
     if Some(newest) <= version(now) {
         return Ok(State::Newest);
     }
@@ -102,32 +138,32 @@ fn update(releases: &str, folder: &Path, now: &str, install: bool) -> Result<Sta
     if !install {
         return Ok(State::Found(newest));
     }
-    if !fs::read(folder.join(PROGRAM)).is_ok_and(|data| system::sha256(&data) == sum) {
-        let data = system::fetch(&format!("{releases}/download/v{newest}/{}", asset(&newest)))?;
-        let data = unzip(&data).map_err(|e| format!("下載的 zip 打不開：{e}"))?;
+    if !fs::read(folder.join(program)).is_ok_and(|data| system::sha256(&data) == sum) {
+        let data = system::fetch(&format!("{releases}/download/v{newest}/{}", asset(name, &newest)))?;
+        let data = unzip(program, &data).map_err(|e| format!("下載的 zip 打不開：{e}"))?;
         if system::sha256(&data) != sum {
-            return Err(format!("下載的 {PROGRAM} 和發行版不同"));
+            return Err(format!("下載的 {program} 和發行版不同"));
         }
-        replace(folder, &data).map_err(|e| format!("無法換掉 {PROGRAM}：{e}"))?;
+        replace(program, folder, &data).map_err(|e| format!("無法寫入 {program}：{e}"))?;
     }
     Ok(State::Installed(newest))
 }
 
 /// The file of a release that has the program in it.
-fn asset(version: &str) -> String {
-    format!("vditerm-{version}-windows-amd64.zip")
+fn asset(name: &str, version: &str) -> String {
+    format!("{name}-{version}-windows-amd64.zip")
 }
 
-fn unzip(data: &[u8]) -> ZipResult<Vec<u8>> {
-    let mut program = Vec::new();
-    ZipArchive::new(Cursor::new(data))?.by_name(PROGRAM)?.read_to_end(&mut program)?;
-    Ok(program)
+fn unzip(program: &str, archive: &[u8]) -> ZipResult<Vec<u8>> {
+    let mut data = Vec::new();
+    ZipArchive::new(Cursor::new(archive))?.by_name(program)?.read_to_end(&mut data)?;
+    Ok(data)
 }
 
 /// Windows lets a running program be renamed but not overwritten.
-fn replace(folder: &Path, data: &[u8]) -> io::Result<()> {
+fn replace(program: &str, folder: &Path, data: &[u8]) -> io::Result<()> {
     let [now, new, old] =
-        ["", ".new", &format!(".{}.old", std::process::id())].map(|end| folder.join(format!("{PROGRAM}{end}")));
+        ["", ".new", &format!(".{}.old", std::process::id())].map(|end| folder.join(format!("{program}{end}")));
     let write = || {
         let mut written = File::create(&new)?;
         written.write_all(data)?;
@@ -135,29 +171,40 @@ fn replace(folder: &Path, data: &[u8]) -> io::Result<()> {
         written.sync_all()?;
         drop(written);
         if now.exists() {
-            fs::rename(&now, &old)?;
+            rename(&now, &old)?;
         }
-        fs::rename(&new, &now).inspect_err(|_| drop(fs::rename(&old, &now)))
+        rename(&new, &now).inspect_err(|_| drop(fs::rename(&old, &now)))
     };
     write().inspect_err(|_| drop(fs::remove_file(&new)))
 }
 
+/// Virus scanners hold a file for a moment.
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    for _ in 0..40 {
+        if fs::rename(from, to).is_ok() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    fs::rename(from, to)
+}
+
 /// Remove what earlier updates replaced. What is still running stays until the next time.
 fn tidy(folder: &Path) {
-    let Ok(_only) = system::lock(folder) else { return };
+    let Ok(_only) = lock(folder) else { return };
     for file in folder.read_dir().into_iter().flatten().flatten() {
         let name = file.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".old") && name.starts_with(PROGRAM) {
+        if name.ends_with(".old") && name.starts_with(VDITERM.program) {
             let _ = fs::remove_file(file.path());
         }
     }
 }
 
 /// The version and the SHA-256 of the program, from what `make package` writes.
-fn parse(text: &str) -> Option<([u32; 3], String)> {
+fn parse(program: &str, text: &str) -> Option<([u32; 3], String)> {
     let (first, sums) = text.split_once('\n')?;
     let mut lines = sums.lines().filter_map(|line| line.split_once("  "));
-    let (sum, _) = lines.find(|(_, name)| *name == PROGRAM)?;
+    let (sum, _) = lines.find(|(_, name)| *name == program)?;
     Some((version(first.trim())?, sum.into()))
 }
 
@@ -274,7 +321,8 @@ mod tests {
     #[test]
     fn the_program_is_taken_out_of_the_zip_of_a_release() {
         let program = b"MZ program ".repeat(1000);
-        let archive = zipped(PROGRAM, &program);
+        let archive = zipped("vm.exe", &program);
+        let unzip = |archive: &[u8]| unzip("vm.exe", archive);
         assert!(archive.len() < program.len() / 10, "it is compressed, like the real one");
         assert_eq!(unzip(&archive).unwrap(), program);
         assert!(unzip(&zipped("other.exe", &program)).is_err());
@@ -293,7 +341,8 @@ mod tests {
 
     #[test]
     fn a_list_needs_the_program() {
-        let list = "0.2.0\naa  another.exe\nbb  VDITerm.exe\n";
+        let parse = |text: &str| parse("VDITerm.exe", text);
+        let list = "0.2.0\naa  vm.exe\nbb  VDITerm.exe\n";
         assert_eq!(parse(list), Some(([0, 2, 0], "bb".into())));
         assert_eq!(parse(&list.replace("bb", "bb  ../")), None);
         assert_eq!(parse("<!DOCTYPE html>\n<html>\n"), None);
@@ -304,10 +353,15 @@ mod tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use std::collections::HashMap;
+    use std::fs::OpenOptions;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::process::{Command, Stdio};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
     use super::*;
 
@@ -322,7 +376,7 @@ mod windows_tests {
     }
 
     impl Releases {
-        fn start(&self) -> String {
+        fn start(&self, product: Product) -> Product {
             let server = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}", server.local_addr().unwrap());
             let releases = self.clone();
@@ -343,13 +397,13 @@ mod windows_tests {
                     let _ = stream.write_all(&[head.as_bytes(), &body].concat());
                 }
             });
-            url
+            Product { releases: url.leak(), ..product }
         }
 
-        fn publish(&self, version: &str, program: &[u8]) {
-            let list = format!("{version}\n{}  {PROGRAM}\n", system::sha256(program));
+        fn publish(&self, Product { program, name, .. }: Product, version: &str, data: &[u8]) {
+            let list = format!("{version}\n{}  {program}\n", system::sha256(data));
             let mut kept = self.0.lock().unwrap();
-            kept.files.insert(format!("/download/v{version}/{}", asset(version)), zipped(PROGRAM, program));
+            kept.files.insert(format!("/download/v{version}/{}", asset(name, version)), zipped(program, data));
             kept.files.insert("/list".into(), list.into());
         }
 
@@ -358,6 +412,8 @@ mod windows_tests {
             asked.into_iter().filter(|path| path.starts_with("/download/")).collect()
         }
     }
+
+    const PROGRAM: &str = VDITERM.program;
 
     struct Folder(PathBuf);
 
@@ -390,15 +446,15 @@ mod windows_tests {
     #[test]
     fn a_newer_version_replaces_a_program_that_is_running() {
         let (releases, folder) = (Releases::default(), Folder::new("update"));
-        let url = releases.start();
+        let product = releases.start(VDITERM);
         let program = folder.0.join(PROGRAM);
         std::fs::copy(r"C:\Windows\System32\cmd.exe", &program).unwrap();
         let mut running = Command::new(&program).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
-        let check = |install| update(&url, &folder.0, "0.9.0", install);
+        let check = |install| update(product, &folder.0, "0.9.0", install);
 
-        releases.publish("0.9.0", b"other");
+        releases.publish(product, "0.9.0", b"other");
         assert_eq!(check(true), Ok(State::Newest));
-        releases.publish("0.10.0", b"new");
+        releases.publish(product, "0.10.0", b"new");
         assert_eq!(check(false), Ok(State::Found("0.10.0".into())), "not what it was told before");
         assert_eq!((releases.asked(), folder.files()), (vec![], vec![PROGRAM.to_string()]));
 
@@ -414,20 +470,38 @@ mod windows_tests {
         running.kill().unwrap();
         running.wait().unwrap();
         tidy(&folder.0);
-        assert_eq!(folder.files(), [PROGRAM]);
+        let begin = Instant::now();
+        while folder.files() != [PROGRAM] {
+            assert!(begin.elapsed() < Duration::from_secs(10), "{:?}", folder.files());
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn a_virus_scanner_that_reads_the_program_delays_the_update() {
+        let folder = Folder::new("scanned");
+        let program = folder.0.join(PROGRAM);
+        let scanner = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&program).unwrap();
+        let scan = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            drop(scanner);
+        });
+        replace(PROGRAM, &folder.0, b"new").unwrap();
+        scan.join().unwrap();
+        assert_eq!(folder.program(), b"new");
     }
 
     #[test]
     fn nothing_changes_when_an_update_fails() {
         let (releases, folder) = (Releases::default(), Folder::new("failed"));
-        let url = releases.start();
+        let product = releases.start(VDITERM);
         let fails = |why: &str| {
-            let result = update(&url, &folder.0, "0.1.0", true);
+            let result = update(product, &folder.0, "0.1.0", true);
             assert!(matches!(&result, Err(said) if said.contains(why)), "{result:?}");
             assert_eq!((folder.files(), folder.program()), (vec![PROGRAM.to_string()], b"old".into()));
         };
         fails("找不到發行版");
-        releases.publish("0.2.0", b"new");
+        releases.publish(product, "0.2.0", b"new");
         let program = "/download/v0.2.0/vditerm-0.2.0-windows-amd64.zip".to_string();
         releases.0.lock().unwrap().files.insert(program.clone(), zipped(PROGRAM, b"ne"));
         fails("VDITerm.exe 和發行版不同");
@@ -436,9 +510,56 @@ mod windows_tests {
         releases.0.lock().unwrap().files.remove(&program);
         fails("找不到發行版");
         let other = system::lock(&folder.0).unwrap();
-        let result = update(&url, &folder.0, "0.1.0", true);
+        let result = update(product, &folder.0, "0.1.0", true);
         assert_eq!(result, Err("另一個視窗正在更新".into()));
         drop(other);
-        assert!(update("http://127.0.0.1:1", &folder.0, "0.1.0", true).unwrap_err().contains("無法連到 GitHub"));
+        let nowhere = Product { releases: "http://127.0.0.1:1", ..product };
+        assert!(update(nowhere, &folder.0, "0.1.0", true).unwrap_err().contains("無法連到 GitHub"));
+        let missing = folder.0.join("no such folder");
+        assert!(update(product, &missing, "0.1.0", true).unwrap_err().contains("無法寫入資料夾"));
+    }
+
+    #[test]
+    fn vm_is_put_next_to_ours() {
+        let (releases, folder) = (Releases::default(), Folder::new("vm"));
+        let vm = releases.start(VM);
+        let archive = "/download/v0.1.0/vm-0.1.0-windows-amd64.zip";
+        let get = || update(vm, &folder.0, "", true);
+        assert!(get().unwrap_err().contains("找不到發行版"));
+        releases.publish(vm, "0.1.0", b"new");
+        releases.0.lock().unwrap().files.insert(archive.into(), zipped("vm.exe", b"ne"));
+        assert_eq!(get(), Err("下載的 vm.exe 和發行版不同".into()));
+        assert_eq!(folder.files(), [PROGRAM], "nothing broken stays there");
+        // A download that was cut off by closing the window.
+        std::fs::write(folder.0.join("vm.exe.new"), "n").unwrap();
+        releases.publish(vm, "0.1.0", b"new");
+        assert_eq!(get(), Ok(State::Installed("0.1.0".into())));
+        assert_eq!(releases.asked(), [archive; 2]);
+        assert_eq!((folder.files(), folder.program()), (vec![PROGRAM.into(), "vm.exe".into()], b"old".into()));
+        assert_eq!(std::fs::read(folder.0.join("vm.exe")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn two_downloads_of_one_window_wait_for_each_other() {
+        let folder = Folder::new("both");
+        let [first, second] = [VDITERM, VM].map(|product| {
+            let releases = Releases::default();
+            let product = releases.start(product);
+            releases.publish(product, "9.0.0", b"new");
+            (releases, product)
+        });
+        // The server does not answer yet, so the first is still at it when the second begins.
+        let busy = first.0.0.lock().unwrap();
+        let begin = |product: Product| {
+            let folder = folder.0.clone();
+            let update = thread::spawn(move || update(product, &folder, "0.1.0", true));
+            thread::sleep(Duration::from_millis(300));
+            update
+        };
+        let begun = [begin(first.1), begin(second.1)];
+        drop(busy);
+        for update in begun {
+            assert_eq!(update.join().unwrap(), Ok(State::Installed("9.0.0".into())));
+        }
     }
 }

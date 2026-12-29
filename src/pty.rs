@@ -47,7 +47,13 @@ impl Inner {
             return Direct::new(wsl, false, size).map(Self::Direct);
         }
         let _ = new;
-        tty::new(&shell.options(folder), size, 0).map(Self::Console)
+        tty::new(&shell.options(folder)?, size, 0).map(Self::Console)
+    }
+
+    /// For a pane whose shell cannot be started: a program that ends at once.
+    pub fn stand_in(size: WindowSize) -> io::Result<Self> {
+        let shell = tty::Shell::new("cmd.exe".into(), ["/d", "/c", "exit", "1"].map(String::from).into());
+        tty::new(&tty::Options { shell: Some(shell), ..Default::default() }, size, 0).map(Self::Console)
     }
 
     /// What there is to read about a virtual machine, one notice on each line.
@@ -242,7 +248,7 @@ mod tests {
     use alacritty_terminal::term::test::TermSize;
 
     use crate::history::Rows;
-    use crate::shell::SHELLS;
+    use crate::shell::{CMD, SHELLS};
 
     /// Sends the answers of the terminal back, as the window does.
     #[derive(Clone, Default)]
@@ -329,6 +335,29 @@ mod tests {
         rig.line("cd C:\\Users; sleep 1");
         rig.wait_for("C:\\Windows", true);
         rig.wait_for("C:\\Users", false);
+    }
+
+    #[test]
+    fn cmd_tells_its_folder_and_when_a_program_runs() {
+        let rig = Rig::new(Inner::open(CMD, "C:\\Windows", None, SIZE).unwrap());
+        rig.report.lock().unwrap().titles = true;
+        rig.wait_for("C:\\Windows", false);
+        rig.line("cd /d C:\\Users");
+        rig.wait_for("C:\\Users", false);
+        for times in [3, 2, 3] {
+            rig.line(&format!("ping -n {times} 127.0.0.1"));
+            rig.wait_for("C:\\Users", true);
+            rig.wait_for("C:\\Users", false);
+        }
+    }
+
+    #[test]
+    fn a_pane_without_its_program_has_one_that_did_not_work() {
+        let away = Shell::chosen("away", r"C:\no such folder\away.exe");
+        assert!(Inner::open(away, "", None, SIZE).is_err());
+        let rig = Rig::new(Inner::stand_in(SIZE).unwrap());
+        rig.wait("end", |rig| rig.thread.is_finished());
+        assert_eq!((*rig.code.lock().unwrap(), rig.report.lock().unwrap().prompted), (Some(1), false));
     }
 
     /// Where there is Linux.

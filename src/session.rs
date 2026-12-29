@@ -38,6 +38,10 @@ pub enum Message {
     /// What vm.exe says about the machine of a session.
     Notice(usize, Notice),
     Vms(vms::Answer),
+    /// The shells of `shell::OTHERS` that are there.
+    Shells(Vec<Shell>),
+    /// The one that the user chose in a window of Windows.
+    Chosen(Shell),
 }
 
 pub struct Proxy {
@@ -89,8 +93,12 @@ pub struct Session {
     pub unseen: Option<State>,
     /// Typed for the user at the first prompt.
     pub first: Option<String>,
-    /// Why its virtual machine cannot be used.
+    /// Why it cannot be used.
     pub problem: Option<String>,
+    /// Whether its program could not even be started.
+    pub failed: bool,
+    /// The virtual machine that it had to make first.
+    pub new: Option<New>,
     /// The drive that its virtual machine is for Windows, or nothing.
     pub drive: String,
     /// Lock this before `history`.
@@ -110,12 +118,18 @@ impl Session {
         settings: &Settings,
         app: EventLoopProxy<Message>,
     ) -> io::Result<Self> {
-        let report = Arc::new(Mutex::new(Report::new(folder)));
+        let mut report = Report::new(folder);
+        report.titles = shell.is_cmd();
+        let report = Arc::new(Mutex::new(report));
         let said = Arc::new(Mutex::new(Vec::new()));
         let proxy = || Proxy { id, app: app.clone(), said: said.clone() };
         let term = Arc::new(FairMutex::new(Term::new(config(settings), &grid(size), proxy())));
         let history = Arc::new(Mutex::new(History::new(size.num_cols as usize, settings.scrollback)));
-        let mut pty = Inner::open(shell, folder, new, size)?;
+        // The pane stays, or the window would not open while the program is away.
+        let (mut pty, problem) = match Inner::open(shell, folder, new, size) {
+            Ok(pty) => (pty, None),
+            Err(e) => (Inner::stand_in(size)?, Some(format!("無法啟動 {}：{e}，可以從「∨」開別的 shell", shell.name))),
+        };
         if let Some(from) = pty.notices() {
             let app = app.clone();
             vms::listen(from, move |notice| drop(app.send_event(Message::Notice(id, notice))));
@@ -139,7 +153,9 @@ impl Session {
             state: None,
             unseen: None,
             first: None,
-            problem: None,
+            failed: problem.is_some(),
+            problem,
+            new: new.cloned(),
             drive: String::new(),
             term,
             history,
@@ -163,12 +179,15 @@ impl Session {
     pub fn show_end(&mut self) {
         if self.exited {
             let code = format!("程式已結束（結束碼 {}）", self.code);
-            self.view.note = Some(self.problem.clone().unwrap_or(code) + "，按任意鍵關閉這個窗格");
+            let next = if self.failed { "" } else { "，按任意鍵關閉這個窗格" };
+            self.view.note = Some(self.problem.clone().unwrap_or(code) + next);
         }
     }
 
     pub fn folder(&self) -> String {
-        self.report.lock().unwrap().folder.clone()
+        let folder = self.report.lock().unwrap().folder.clone();
+        // Git Bash tells a path of Windows the way Linux writes one.
+        if self.shell.is_linux() { folder } else { folder.replace('/', "\\") }
     }
 
     pub fn busy(&self) -> bool {
@@ -287,7 +306,14 @@ impl Session {
         }
         drop(term);
         self.follow();
-        self.write(b"\x0c".as_slice());
+        if self.shell.is_cmd() {
+            // It does not know Ctrl+L. Ctrl+Home and Ctrl+End remove what the user has typed.
+            if !self.busy() {
+                self.write(b"\x1b[1;5H\x1b[1;5Fcls\r".as_slice());
+            }
+        } else {
+            self.write(b"\x0c".as_slice());
+        }
     }
 
     pub fn resize(&mut self, size: WindowSize) {

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::vms::{
-    Field, LARGEST_DISK, LEAST_DISK, LEAST_MEMORY, Machine, New, Port, Power, Size, all_cpus, all_memory,
+    Field, ITSELF, LARGEST_DISK, LEAST_DISK, LEAST_MEMORY, Machine, New, Port, Power, Size, USER, all_cpus, all_memory,
 };
 
 const INSIDE: f32 = 12.0;
@@ -17,14 +17,11 @@ pub fn show(ui: &mut Ui, area: Rect, shown: &Shown, scroll: &mut (f32, f32), fie
     let mut order = None;
     let title = ("虛擬機", "關閉虛擬機".into());
     let close = panel(ui, area, title, theme, scroll, |ui| {
-        if let Some(problem) = &vms.problem {
-            note(ui, 0.0, problem, WRONG);
-            let at = row(ui, ROW);
-            if act(ui, theme, id(FORM, "vm.exe"), at, "選擇 vm.exe", true) {
-                order = Some(Order::Program);
-            }
+        if vms.problem.is_some() {
+            order = programs(ui, shown);
             return;
         }
+        news(ui, vms);
         let Some(machines) = &vms.machines else { return note(ui, 0.0, "正在讀取…", MUTED) };
         if machines.is_empty() && vms.new.is_none() {
             note(ui, 0.0, "還沒有虛擬機。", MUTED);
@@ -36,13 +33,56 @@ pub fn show(ui: &mut Ui, area: Rect, shown: &Shown, scroll: &mut (f32, f32), fie
             card(ui, theme, |ui| form(ui, shown, new, field, &mut order));
         } else {
             let at = row(ui, ROW);
-            ui.painter().rect_filled(at, ROUND, color(theme.background));
-            if button_as(ui, id(FORM, "新增"), at, "新增虛擬機", None, false, hover_color(theme)).clicked() {
+            if offer(ui, theme, id(FORM, "新增"), at, "新增虛擬機", false, true) {
                 order = Some(Order::Plan(Some(New::default())));
             }
         }
     });
     if close { Some(Action::Show(None)) } else { order.map(Action::Vm) }
+}
+
+/// Which vm.exe is in use, and what else could be: the one that VDITerm downloads, or one of the user.
+pub fn programs(ui: &mut Ui, shown: &Shown) -> Option<Order> {
+    let (theme, vms, chosen) = (shown.settings.theme, shown.vms, !shown.settings.vm_program.is_empty());
+    let mut order = None;
+    match &vms.problem {
+        Some(problem) => note(ui, 0.0, problem, WRONG),
+        None if vms.machines.is_none() => {
+            note(ui, 0.0, "正在讀取…", MUTED);
+            return None;
+        }
+        None => {}
+    }
+    let [left, right] = halves(row(ui, ROW), GAP);
+    let (text, ours, usable) = match vms.downloaded {
+        Some(_) if chosen => ("改用下載的", false, true),
+        Some(_) => ("下載的 vm.exe", true, true),
+        None => ("下載 vm.exe", false, vms.work(ITSELF).is_none()),
+    };
+    if offer(ui, theme, id(FORM, "下載"), left, text, ours, usable) && !ours {
+        order = Some(Order::Download);
+    }
+    let text = if chosen { "自己選的 vm.exe" } else { "設定 vm.exe 路徑" };
+    if offer(ui, theme, id(FORM, "路徑"), right, text, chosen, true) {
+        order = Some(Order::Program);
+    }
+    let version = vms.downloaded.as_ref().filter(|version| ours && !version.is_empty());
+    if chosen {
+        let at = row(ui, LINE);
+        write_end(ui, at, &shown.settings.vm_program, MUTED);
+    } else if let Some(version) = version {
+        note(ui, 0.0, &format!("版本 {version}"), MUTED);
+    }
+    news(ui, vms);
+    order
+}
+
+/// What is being done to vm.exe itself, or went wrong with that. Returns whether there is anything.
+pub fn news(ui: &mut Ui, vms: &Vms) -> bool {
+    let failed = vms.failed.as_ref().filter(|(name, _)| name == ITSELF).map(|(_, text)| (text.as_str(), WRONG));
+    let news = vms.work(ITSELF).map(|text| (text, BRIGHT)).or(failed);
+    news.into_iter().for_each(|(text, color)| note(ui, 0.0, text, color));
+    news.is_some()
 }
 
 pub fn id(machine: &str, what: &str) -> Id {
@@ -108,14 +148,15 @@ fn describe(ui: &mut Ui, shown: &Shown, machine: &Machine, field: &mut Rect, ord
     let bold = FontId::new(TEXT, FontFamily::Name("bold".into()));
     ui.painter().text(at.left_center() + vec2(18.0, 0.0), Align2::LEFT_CENTER, name, bold, BRIGHT);
     ui.painter().text(at.right_center(), Align2::RIGHT_CENTER, power.name(), regular(), MUTED);
-    let sizes = format!("{} CPU · {} · 硬碟 {used:.1}／{} GB", size.cpus, gigabytes(size.memory), size.disk);
-    note(ui, INSIDE, &sizes, MUTED);
-
     let work = vms.work(name);
     if let Some(work) = work {
         note(ui, INSIDE, work, BRIGHT);
-    } else if let Some((_, problem)) = vms.failed.as_ref().filter(|(machine, _)| machine == name) {
-        note(ui, INSIDE, problem, WRONG);
+    } else {
+        let sizes = format!("{} CPU · {} · 硬碟 {used:.1}／{} GB", size.cpus, gigabytes(size.memory), size.disk);
+        note(ui, INSIDE, &sizes, MUTED);
+        if let Some((_, problem)) = vms.failed.as_ref().filter(|(machine, _)| machine == name) {
+            note(ui, INSIDE, problem, WRONG);
+        }
     }
 
     let [first, second, third] = columns(line(ui, ROW));
@@ -229,7 +270,12 @@ fn numbers(ui: &mut Ui, theme: &Theme, machine: &str, size: &mut Size, least_dis
 fn entry(ui: &mut Ui, shown: &Shown, this: Field, at: Rect, typed: (&str, &str), field: &mut Rect) -> bool {
     let theme = shown.settings.theme;
     let typing = shown.vms.typing == Some(this);
-    let response = ui.interact(at, id(FORM, if this == Field::Name { "名稱" } else { "port" }), Sense::click());
+    let name = match this {
+        Field::Name => "名稱",
+        Field::User => "使用者",
+        Field::Port => "port",
+    };
+    let response = ui.interact(at, id(FORM, name), Sense::click());
     if typing {
         *field = at;
         text_field(ui, at, theme);
@@ -253,14 +299,20 @@ fn form(ui: &mut Ui, shown: &Shown, new: &New, field: &mut Rect, order: &mut Opt
     let bold = FontId::new(TEXT, FontFamily::Name("bold".into()));
     ui.painter().text(at.left_center(), Align2::LEFT_CENTER, "新的虛擬機", bold, BRIGHT);
 
-    let at = line(ui, ROW);
-    ui.painter().text(at.left_center(), Align2::LEFT_CENTER, "名稱", regular(), MUTED);
-    if entry(ui, shown, Field::Name, at.with_min_x(at.left() + NAMES), (&new.name, "例如 dev"), field) {
-        *order = Some(Order::Type(Some(Field::Name)));
-    }
-    let problem = vms.name_problem();
-    if let Some(problem) = problem {
-        note(ui, INSIDE, problem, WRONG);
+    let fields = [
+        (Field::Name, "名稱", &new.name, vms.free_name(), vms.name_problem()),
+        (Field::User, "使用者", &new.user, USER.into(), vms.user_problem()),
+    ];
+    let right = fields.iter().all(|(.., problem)| problem.is_none());
+    for (this, label, typed, otherwise, problem) in fields {
+        let at = line(ui, ROW);
+        ui.painter().text(at.left_center(), Align2::LEFT_CENTER, label, regular(), MUTED);
+        if entry(ui, shown, this, at.with_min_x(at.left() + NAMES), (typed, &otherwise), field) {
+            *order = Some(Order::Type(Some(this)));
+        }
+        if let Some(problem) = problem {
+            note(ui, INSIDE, problem, WRONG);
+        }
     }
     let mut size = new.size;
     numbers(ui, theme, FORM, &mut size, LEAST_DISK);
@@ -286,7 +338,7 @@ fn form(ui: &mut Ui, shown: &Shown, new: &New, field: &mut Rect, order: &mut Opt
     note(ui, INSIDE, "Ubuntu 24.04，第一次要下載約 240 MB。", MUTED);
 
     let [make, cancel] = columns(line(ui, ROW));
-    if act(ui, theme, id(FORM, "建立"), make, "建立", problem.is_none() && !new.name.is_empty()) {
+    if act(ui, theme, id(FORM, "建立"), make, "建立", right) {
         *order = Some(Order::Make);
     }
     if act(ui, theme, id(FORM, "取消"), cancel, "取消", true) {

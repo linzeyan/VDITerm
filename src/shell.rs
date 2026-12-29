@@ -1,11 +1,14 @@
 //! The shells, and what they and the programs in them say about themselves.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
 
 use alacritty_terminal::tty::{self, Options};
+
+use crate::programs;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shell {
@@ -15,9 +18,15 @@ pub struct Shell {
 
 pub const WSL: Shell = Shell { name: "WSL", program: "wsl.exe" };
 pub const POWERSHELL: Shell = Shell { name: "PowerShell", program: "powershell.exe" };
+pub const POWERSHELL_7: Shell = Shell { name: "PowerShell 7", program: "pwsh.exe" };
+/// Known by the program that shows where Git is. What runs is another one there.
+pub const GIT_BASH: Shell = Shell { name: "Git Bash", program: "git-bash.exe" };
+pub const CMD: Shell = Shell { name: "命令提示字元", program: "cmd.exe" };
 
-/// Those that are always there. The others are virtual machines.
+/// Those that are always there. The others are `OTHERS`, virtual machines, and programs that the user chose.
 pub const SHELLS: [Shell; 2] = [WSL, POWERSHELL];
+/// Those that are shown if they are on this computer.
+pub const OTHERS: [Shell; 3] = [POWERSHELL_7, GIT_BASH, CMD];
 
 const MACHINE: &str = "vm.exe";
 /// Before the name of a machine in the settings.
@@ -52,33 +61,77 @@ pub struct Start {
 impl Shell {
     /// The virtual machine with this name.
     pub fn machine(name: &str) -> Self {
-        static NAMES: Mutex<Vec<&str>> = Mutex::new(Vec::new());
-        let mut names = NAMES.lock().unwrap();
-        let known = names.iter().find(|known| **known == name).copied();
-        let name = known.unwrap_or_else(|| {
-            let name = String::from(name).leak();
-            names.push(name);
-            name
-        });
-        Self { name, program: MACHINE }
+        Self { name: kept(name), program: MACHINE }
+    }
+
+    /// A program that the user chose, by its whole path.
+    pub fn chosen(name: &str, path: &str) -> Self {
+        Self { name: kept(name), program: kept(path) }
     }
 
     pub fn is_machine(&self) -> bool {
         self.program == MACHINE
     }
 
+    pub fn is_chosen(&self) -> bool {
+        self.program.contains('\\')
+    }
+
+    /// Whether its files are those of Linux.
     pub fn is_linux(&self) -> bool {
-        *self != POWERSHELL
+        *self == WSL || self.is_machine()
+    }
+
+    /// Whether it writes paths and quotes as Linux does.
+    pub fn is_unix(&self) -> bool {
+        self.is_linux() || self.is_git_bash()
+    }
+
+    pub fn is_powershell(&self) -> bool {
+        self.runs(POWERSHELL.program) || self.runs(POWERSHELL_7.program)
+    }
+
+    pub fn is_git_bash(&self) -> bool {
+        self.runs(GIT_BASH.program)
+    }
+
+    pub fn is_cmd(&self) -> bool {
+        self.runs(CMD.program)
+    }
+
+    fn runs(&self, program: &str) -> bool {
+        self.program.rsplit(['\\', '/']).next().is_some_and(|own| own.eq_ignore_ascii_case(program))
+    }
+
+    /// What a tab shows of a title. Windows puts the path of the program there, and cmd what it runs behind that.
+    pub fn title<'a>(&self, title: &'a str) -> &'a str {
+        let (path, runs) = title.split_once(" - ").unwrap_or((title, ""));
+        let file = path.rsplit('\\').next().unwrap_or(path);
+        if path.get(1..3) != Some(":\\") || !file.to_ascii_lowercase().ends_with(".exe") {
+            title
+        } else if !runs.is_empty() {
+            runs
+        } else if self.runs(file) {
+            self.name
+        } else {
+            file
+        }
     }
 
     /// What the settings call it.
     pub fn saved(&self) -> String {
-        format!("{}{}", if self.is_machine() { MARK } else { "" }, self.name)
+        match self {
+            Self { name, .. } if self.is_machine() => format!("{MARK}{name}"),
+            Self { name, program } if self.is_chosen() => format!("{name}|{program}"),
+            Self { name, .. } => (*name).into(),
+        }
     }
 
     pub fn from_saved(text: &str) -> Option<Self> {
         let machine = text.strip_prefix(MARK).filter(|name| is_name(name)).map(Self::machine);
-        machine.or_else(|| SHELLS.into_iter().find(|shell| shell.name == text))
+        let chosen = text.split_once('|').map(|(name, path)| Self::chosen(name, path));
+        let chosen = chosen.filter(|shell| shell.is_chosen() && !shell.name.is_empty());
+        machine.or(chosen).or_else(|| SHELLS.into_iter().chain(OTHERS).find(|shell| shell.name == text))
     }
 
     /// How to start it in `folder`, or in the home folder if that is empty.
@@ -93,24 +146,55 @@ impl Shell {
             env.insert("PS0".into(), PS0.into());
             (vec!["--cd", if folder.is_empty() { "~" } else { folder }], home)
         } else {
+            let args = if self.is_powershell() {
+                vec!["-NoLogo", "-NoExit", "-Command", PROFILE]
+            } else if self.is_git_bash() {
+                env.insert("PROMPT_COMMAND".into(), PROMPT_COMMAND.replace("$PWD", "$(pwd -W)"));
+                env.insert("PS0".into(), PS0.to_owned() + r" \010");
+                env.insert("CHERE_INVOKING".into(), "1".into());
+                vec!["--login", "-i"]
+            } else {
+                if self.is_cmd() {
+                    let prompt = std::env::var("PROMPT").unwrap_or("$P$G".into());
+                    env.insert("PROMPT".into(), format!(r"$e]9;9;$P$e\{prompt}"));
+                }
+                Vec::new()
+            };
             let folder = Some(PathBuf::from(folder)).filter(|folder| folder.is_dir());
-            (vec!["-NoLogo", "-NoExit", "-Command", PROFILE], folder.or(home))
+            (args, folder.or(home))
         };
         Start { args: args.into_iter().map(String::from).collect(), folder, env }
     }
 
-    /// How to start it in a Windows console.
-    pub fn options(&self, folder: &str) -> Options {
+    /// How to start it in a Windows console. Fails if its program is not there.
+    pub fn options(&self, folder: &str) -> io::Result<Options> {
+        let missing = || io::Error::other(format!("找不到 {}", self.program));
+        let mut program = programs::find(*self).ok_or_else(missing)?;
+        if self.is_git_bash() {
+            program = program.with_file_name(r"bin\bash.exe");
+        }
         let Start { args, folder, env } = self.start(folder);
-        Options {
-            shell: Some(tty::Shell::new(self.program.into(), args)),
+        Ok(Options {
+            shell: Some(tty::Shell::new(format!("\"{}\"", program.display()), args)),
             working_directory: folder,
             env,
             #[cfg(windows)]
             escape_args: true,
             ..Default::default()
-        }
+        })
     }
+}
+
+/// The same text, for as long as the program runs.
+fn kept(text: &str) -> &'static str {
+    static TEXTS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+    let mut texts = TEXTS.lock().unwrap();
+    let known = texts.iter().find(|known| **known == text).copied();
+    known.unwrap_or_else(|| {
+        let text = String::from(text).leak();
+        texts.push(text);
+        text
+    })
 }
 
 /// What to run in a virtual machine, before the program that is a shell for us.
@@ -172,6 +256,8 @@ pub struct Report {
     pub busy: bool,
     /// Whether a program asked to tell keys such as Ctrl+Enter from Enter (the keyboard protocol of kitty).
     pub keys: bool,
+    /// Whether its title shows that it runs a program, as that of cmd does.
+    pub titles: bool,
     /// A command that has ended, and whether it did what it should. For the window to take.
     pub ended: Option<bool>,
     /// What programs say they are doing (OSC 7501), by the names they give to their parts.
@@ -252,9 +338,12 @@ impl Report {
         } else if let Some(code) = text.strip_prefix("133;D").filter(|_| self.busy) {
             // The user stops a command with Ctrl+C, and sees that.
             self.ended = (code != ";130").then_some(matches!(code, "" | ";" | ";0"));
+            self.busy = false;
         } else if text.starts_with("133;C") {
             self.busy = true;
             self.states.clear();
+        } else if let Some(title) = text.strip_prefix("0;").filter(|_| self.titles) {
+            self.busy |= title.contains(" - ");
         } else if text == "7501;?" {
             return format!("\x1b]{text}{end}");
         } else if let Some(fields) = text.strip_prefix("7501;") {
@@ -293,11 +382,76 @@ mod tests {
     fn shells_are_known_by_what_the_settings_call_them() {
         let machine = Shell::machine("dev-2");
         assert_eq!((machine, machine.is_machine(), machine.is_linux()), (Shell::machine("dev-2"), true, true));
-        for (shell, text) in [(WSL, "WSL"), (POWERSHELL, "PowerShell"), (machine, "VM dev-2")] {
+        let chosen = Shell::chosen("nu 中文", r"D:\my tools\nu.exe");
+        for (shell, text) in [
+            (WSL, "WSL"),
+            (POWERSHELL, "PowerShell"),
+            (POWERSHELL_7, "PowerShell 7"),
+            (GIT_BASH, "Git Bash"),
+            (CMD, "命令提示字元"),
+            (machine, "VM dev-2"),
+            (chosen, r"nu 中文|D:\my tools\nu.exe"),
+        ] {
             assert_eq!((shell.saved().as_str(), Shell::from_saved(text)), (text, Some(shell)));
         }
-        for text in ["", "dev-2", "VM ", "VM Dev", "VM -a", "VM a-", "VM a b", "VM --force"] {
+        for text in
+            ["", "dev-2", "VM ", "VM Dev", "VM -a", "VM a-", "VM a b", "VM --force", "|", r"|D:\a.exe", "-f|vm.exe"]
+        {
             assert_eq!(Shell::from_saved(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn only_wsl_and_machines_have_the_files_of_linux() {
+        for shell in [POWERSHELL, POWERSHELL_7, GIT_BASH, CMD, Shell::chosen("nu", r"D:\nu.exe")] {
+            assert!(!shell.is_linux(), "{}", shell.name);
+        }
+        let own_git = Shell::chosen("git-bash", r"D:\Git\git-bash.exe");
+        assert!([WSL, Shell::machine("a"), GIT_BASH, own_git].iter().all(Shell::is_unix));
+        assert!(![POWERSHELL, POWERSHELL_7, CMD, Shell::chosen("nu", r"D:\nu.exe")].iter().any(Shell::is_unix));
+    }
+
+    /// The program is what counts, not whether VDITerm found it or the user chose it.
+    #[test]
+    fn each_shell_is_started_in_a_way_that_it_tells_its_folder() {
+        let folder = std::env::temp_dir();
+        let start = |shell: Shell| shell.start(&folder.to_string_lossy());
+        for shell in [POWERSHELL_7, Shell::chosen("pwsh", r"D:\7 preview\PWSH.EXE")] {
+            assert_eq!(start(shell).args, start(POWERSHELL).args, "{}", shell.name);
+        }
+        for shell in [CMD, Shell::chosen("cmd", r"D:\cmd.exe")] {
+            assert!(start(shell).args.is_empty());
+            assert!(start(shell).env["PROMPT"].starts_with(r"$e]9;9;$P$e\"), "{}", start(shell).env["PROMPT"]);
+        }
+        let other = start(Shell::chosen("nu", r"D:\nu.exe"));
+        assert_eq!((other.args.len(), other.env.len(), other.folder), (0, 1, Some(folder)), "nothing it does not know");
+    }
+
+    #[test]
+    fn a_program_is_started_where_it_is_or_not_at_all() {
+        let file = std::env::temp_dir().join(format!("vditerm {}", std::process::id())).join("git-bash.exe");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let git = Shell::chosen("git-bash", &file.to_string_lossy());
+        let args = ["--login", "-i"].map(String::from).into();
+        let bash = format!("\"{}\"", file.with_file_name(r"bin\bash.exe").display());
+        assert_eq!(git.options("").unwrap().shell, Some(tty::Shell::new(bash, args)), "its name has a space");
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+        assert_eq!(git.options("").unwrap_err().to_string(), format!("找不到 {}", file.display()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn git_bash_tells_its_folder_as_windows_knows_it() {
+        for shell in [GIT_BASH, Shell::chosen("git-bash", r"D:\Git\git-bash.exe")] {
+            let Start { args, env, .. } = shell.start("/tmp");
+            assert_eq!((args.join(" ").as_str(), env["CHERE_INVOKING"].as_str()), ("--login -i", "1"));
+            // Only the bash of Git has this option.
+            let script = r#"pwd() { [ "$*" = -W ] && echo "C:/Users/me/中文 x"; }
+                printf %s "${PS0@P}"; (exit 3); eval "$PROMPT_COMMAND""#;
+            let out = Command::new("bash").args(["-c", script]).envs(env).output().unwrap();
+            let (report, _) = read(&String::from_utf8(out.stdout).unwrap());
+            assert_eq!((report.folder.as_str(), report.ended), ("C:/Users/me/中文 x", Some(false)));
         }
     }
 
@@ -321,6 +475,44 @@ mod tests {
         assert_eq!((report.folder.as_str(), report.busy), ("/home/me/中文 x", true));
         let report = after(&format!("{started}ok\x1b]0;title\x07\x1b]9;9;\"C:\\tmp\"\x1b\\"));
         assert_eq!((report.folder.as_str(), report.busy), ("C:\\tmp", false));
+        let report = after(&format!("{started}ok\x1b]133;D;0\x07\x1b]133;A\x07> "));
+        assert!(!report.busy, "not every program says where it is");
+    }
+
+    #[test]
+    fn cmd_tells_in_its_title_that_it_runs_a_program() {
+        let after = |output: &str| {
+            let mut report = Report { titles: true, ..Report::default() };
+            report.read(output.as_bytes());
+            report
+        };
+        let prompt = "\x1b]9;9;C:\\tmp\x1b\\C:\\tmp>";
+        let title = |text: &str| format!("\x1b]0;C:\\Windows\\cmd.exe{text}\x07");
+        assert!(!after(&format!("{}{prompt}", title(""))).busy);
+        let running = format!("{}{prompt}ping\r\n{}", title(""), title(" - ping  -t localhost"));
+        assert!(after(&running).busy);
+        let report = after(&format!("{running}{}{prompt}", title("")));
+        assert_eq!((report.busy, report.ended), (false, None), "it does not tell whether that worked");
+        assert!(!super::tests::after(&running).busy, "in the title of others it means nothing");
+    }
+
+    #[test]
+    fn a_title_does_not_start_with_the_path_of_a_program() {
+        let own = Shell::chosen("nu", r"D:\tools\nu.exe");
+        for (shell, title, shown) in [
+            (POWERSHELL, r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "PowerShell"),
+            (CMD, r"C:\WINDOWS\system32\CMD.EXE", "命令提示字元"),
+            (CMD, r"C:\Windows\System32\cmd.exe - ping  -t localhost", "ping  -t localhost"),
+            (own, r"D:\tools\nu.exe", "nu"),
+            (POWERSHELL, r"C:\Windows\System32\cmd.exe", "cmd.exe"),
+            (CMD, "mine - ping", "mine - ping"),
+            (WSL, "me@pc: ~", "me@pc: ~"),
+            (WSL, r"vim C:\a.exe", r"vim C:\a.exe"),
+            (WSL, "中文", "中文"),
+            (WSL, "", ""),
+        ] {
+            assert_eq!(shell.title(title), shown, "{title}");
+        }
     }
 
     #[test]

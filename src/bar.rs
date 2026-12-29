@@ -2,6 +2,7 @@ mod files;
 mod popup;
 mod vms;
 
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,12 +20,13 @@ use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use crate::files::{Do, Files};
 use crate::fonts::{self, Font};
 use crate::icons::icon;
+use crate::programs;
 use crate::screen::{THEMES, Theme};
 use crate::settings::{CELL, CURSORS, LETTER_SPACING, LINE_HEIGHT, PADDING, SCROLLBACK, Settings};
 use crate::shell::{SHELLS, Shell, State};
 use crate::shortcuts::{Command, SHORTCUTS};
 use crate::update::{self, VERSION};
-use crate::vms::{Order, Vms};
+use crate::vms::{ITSELF, Order, Vms};
 pub use popup::{ALL_HOSTS, Popup, host, matches};
 
 const HEIGHT: f32 = 36.0;
@@ -105,6 +107,8 @@ pub enum Action {
     Connect(String),
     File(Do),
     Open(Shell),
+    /// Let the user choose a program that is not in the list of shells.
+    ChooseShell,
     Show(Option<Panel>),
     Vm(Order),
     Change(Settings),
@@ -112,6 +116,8 @@ pub enum Action {
     Record(Option<usize>),
     /// What the user chose when asked.
     Answer(bool),
+    /// The other thing that the question offers.
+    Other,
     /// Look for a newer version, or install the one that was found.
     Update,
     Restart,
@@ -130,11 +136,16 @@ pub struct Label<'a> {
 }
 
 /// Something that the user has to answer first.
+#[derive(Default)]
 pub struct Question {
     pub title: String,
     pub text: String,
     /// What the button to agree says.
     pub yes: &'static str,
+    /// What the button for another way to agree says.
+    pub other: Option<&'static str>,
+    /// What went wrong the last time, or nothing.
+    pub problem: String,
 }
 
 pub struct Shown<'a> {
@@ -151,6 +162,8 @@ pub struct Shown<'a> {
     pub font: &'a str,
     pub panel: Option<Panel>,
     pub vms: &'a Vms,
+    /// The shells of `shell::OTHERS` that are there.
+    pub shells: &'a [Shell],
     pub recording: Option<usize>,
     /// The computers to connect to, when they are known.
     pub hosts: Option<&'a [String]>,
@@ -178,6 +191,9 @@ struct Hint {
     next: Option<Instant>,
 }
 
+/// Those of the shells, by their programs. Read when they are shown for the first time.
+type Icons = HashMap<&'static str, Option<TextureHandle>>;
+
 /// The tab strip, its menu, and the settings when they are open.
 pub struct Bar {
     egui: Context,
@@ -188,8 +204,7 @@ pub struct Bar {
     /// Letters that `renderer` does not know yet.
     textures: TexturesDelta,
     started: Instant,
-    /// One for each of `SHELLS`.
-    icons: Vec<Option<TextureHandle>>,
+    icons: Icons,
     /// The panel that was open last, how far down it is scrolled, and how high it is.
     panel: Option<Panel>,
     scroll: (f32, f32),
@@ -209,7 +224,7 @@ pub struct Bar {
 
 impl Bar {
     /// `terminal` is for characters that the fonts of Windows itself do not have.
-    pub fn new(terminal: Font, scale: f64) -> Self {
+    pub fn new(terminal: Font) -> Self {
         let egui = Context::default();
         egui.all_styles_mut(|style| style.spacing.scroll = ScrollStyle::solid());
 
@@ -239,12 +254,6 @@ impl Bar {
         fonts.families.extend(families);
         egui.set_fonts(fonts);
 
-        let size = (ICON as f64 * scale).round() as usize;
-        let icons = SHELLS.map(|shell| {
-            let pixels = icon(shell.program, size)?;
-            let pixels = pixels.into_iter().map(|[r, g, b, a]| Color32::from_rgba_premultiplied(r, g, b, a)).collect();
-            Some(egui.load_texture(shell.name, ColorImage::new([size, size], pixels), TextureOptions::LINEAR))
-        });
         Self {
             egui,
             // Its cache keeps several copies of the window, and is slower when something changed.
@@ -253,7 +262,7 @@ impl Bar {
             painted: Default::default(),
             textures: TexturesDelta::default(),
             started: Instant::now(),
-            icons: icons.into(),
+            icons: Icons::new(),
             panel: None,
             scroll: (0.0, 0.0),
             files: Default::default(),
@@ -344,12 +353,12 @@ impl Bar {
                 action = action.take().or(clicked);
             }
             let open = matches!(self.popup, Some(Popup::Menu));
-            let (clicked, more, toggled) = strip(ui, top, shown, &self.icons, open, &mut self.field);
+            let (clicked, more, toggled) = strip(ui, top, shown, &mut self.icons, open, &mut self.field);
             action = action.take().or(clicked);
             if toggled {
                 self.popup = (!open).then_some(Popup::Menu);
             } else if let Some(popup) = &self.popup {
-                let (area, clicked) = popup::show(ui, popup, more, shown, &self.icons, &mut self.field);
+                let (area, clicked) = popup::show(ui, popup, more, shown, &mut self.icons, &mut self.field);
                 let outside = |pos: Pos2| !area.contains(pos) && !(open && more.contains(pos));
                 let elsewhere = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(outside));
                 if elsewhere || clicked.is_some() {
@@ -458,7 +467,7 @@ fn strip(
     ui: &mut Ui,
     area: Rect,
     shown: &Shown,
-    icons: &[Option<TextureHandle>],
+    icons: &mut Icons,
     menu_open: bool,
     field: &mut Rect,
 ) -> (Option<Action>, Rect, bool) {
@@ -505,7 +514,10 @@ fn strip(
             ui.painter().vline(tab.right(), tab.y_range().shrink(8.0), Stroke::new(1.0_f32, hover));
         }
         let at = pos2(tab.left() + 20.0, tab.center().y);
-        let drawn = width > 60.0 && draw_icon(ui, icons, &shell, at);
+        let drawn = width > 60.0;
+        if drawn {
+            draw_icon(ui, icons, shell, at);
+        }
         let mut left = tab.left() + if drawn { 36.0 } else { 12.0 };
         let state = state.and_then(mark);
         if let Some((draw, _)) = state {
@@ -621,43 +633,67 @@ fn mark(state: State) -> Option<Mark> {
 }
 
 /// Ask something in the middle of the window. Nothing else can be clicked meanwhile.
-fn ask(ui: &mut Ui, Question { title, text, yes: agree }: &Question, theme: &Theme) -> Option<Action> {
+fn ask(ui: &mut Ui, question: &Question, theme: &Theme) -> Option<Action> {
     const LINE: f32 = 20.0;
+    const INSIDE: f32 = DIALOG - 48.0;
+    let &Question { ref title, ref text, yes: agree, other, ref problem } = question;
     let window = ui.ctx().content_rect();
     ui.interact(window, Id::new("behind"), Sense::click_and_drag());
     ui.painter().rect_filled(window, 0.0, Color32::from_black_alpha(120));
-    let size = vec2(DIALOG, 100.0 + ROW + text.lines().count() as f32 * LINE);
+    let problem = (!problem.is_empty()).then(|| ui.painter().layout(problem.clone(), regular(), WRONG, INSIDE));
+    let first = problem.as_ref().map_or(0.0, |problem| problem.size().y + GAP);
+    let size = vec2(DIALOG, 100.0 + ROW + first + text.lines().count() as f32 * LINE);
     let (area, hover) = (Rect::from_center_size(window.center(), size), hover_color(theme));
     ui.painter().rect(area, 8.0, strip_color(theme), Stroke::new(1.0_f32, hover), StrokeKind::Inside);
     let at = area.min + vec2(24.0, 20.0);
     ui.painter().text(at, Align2::LEFT_TOP, title, FontId::proportional(18.0), BRIGHT);
-    for (i, line) in text.lines().enumerate() {
-        let at = at + vec2(0.0, 36.0 + i as f32 * LINE);
-        write(ui, Rect::from_min_size(at, vec2(DIALOG - 48.0, LINE)), line, MUTED);
+    let at = at + vec2(0.0, 36.0);
+    if let Some(problem) = problem {
+        ui.painter().galley(at, problem, WRONG);
     }
-    let yes = Rect::from_min_size(area.max - vec2(24.0 + 100.0, 20.0 + ROW), vec2(100.0, ROW));
-    let no = yes.translate(vec2(-100.0 - GAP, 0.0));
+    for (i, line) in text.lines().enumerate() {
+        let at = at + vec2(0.0, first + i as f32 * LINE);
+        write(ui, Rect::from_min_size(at, vec2(INSIDE, LINE)), line, MUTED);
+    }
+    let mut right = area.max - vec2(24.0, 20.0);
+    let mut place = |text: &str| {
+        let width = ui.painter().layout_no_wrap(text.into(), regular(), BRIGHT).size().x + 24.0;
+        let place = Rect::from_two_pos(right, right - vec2(width.max(100.0), ROW));
+        right.x = place.left() - GAP;
+        place
+    };
+    let yes = place(agree);
+    let other = other.map(|other| (other, place(other)));
+    let no = place("取消");
     let agreed = ui.interact(yes, button_id(agree, None), Sense::click());
     let fill = if agreed.contains_pointer() { Color32::from_rgb(0x1f, 0x62, 0xac) } else { AGREE };
     ui.painter().rect_filled(yes, ROUND, fill);
     ui.painter().text(yes.center(), Align2::CENTER_CENTER, agree, regular(), BRIGHT);
-    ui.painter().rect_filled(no, ROUND, color(theme.background));
-    let refused = button(ui, no, "取消", None, false, hover);
+    let refused = offer(ui, theme, button_id("取消", None), no, "取消", false, true);
+    let other = other.is_some_and(|(text, at)| offer(ui, theme, button_id(text, None), at, text, false, true));
+    if other {
+        return Some(Action::Other);
+    }
     (agreed.clicked() || refused).then_some(Action::Answer(agreed.clicked()))
 }
 
-fn draw_icon(ui: &Ui, icons: &[Option<TextureHandle>], shell: &Shell, center: Pos2) -> bool {
+fn draw_icon(ui: &Ui, icons: &mut Icons, shell: Shell, center: Pos2) {
+    let sign = |sign, color| {
+        ui.painter().text(center, Align2::CENTER_CENTER, sign, FontId::proportional(ICON), color);
+    };
     if shell.is_machine() {
-        let color = Color32::from_rgb(0xe9, 0x8a, 0x5b);
-        ui.painter().text(center, Align2::CENTER_CENTER, MACHINE, FontId::proportional(ICON), color);
-        return true;
+        return sign(MACHINE, Color32::from_rgb(0xe9, 0x8a, 0x5b));
     }
-    let icon = SHELLS.iter().position(|s| s == shell).and_then(|i| icons[i].as_ref());
-    if let Some(icon) = icon {
-        let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-        ui.painter().image(icon.id(), Rect::from_center_size(center, Vec2::splat(ICON)), whole, Color32::WHITE);
-    }
-    icon.is_some()
+    let icon = icons.entry(shell.program).or_insert_with(|| {
+        let size = (ICON * ui.pixels_per_point()).round() as usize;
+        let pixels = icon(&programs::find(shell)?, size)?;
+        let pixels = pixels.into_iter().map(|[r, g, b, a]| Color32::from_rgba_premultiplied(r, g, b, a)).collect();
+        let image = ColorImage::new([size, size], pixels);
+        Some(ui.ctx().load_texture(shell.program, image, TextureOptions::LINEAR))
+    });
+    let Some(icon) = icon else { return sign(ENTER, MUTED) };
+    let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    ui.painter().image(icon.id(), Rect::from_center_size(center, Vec2::splat(ICON)), whole, Color32::WHITE);
 }
 
 /// A number to change, by how much at once, and the smallest and largest.
@@ -783,12 +819,36 @@ fn settings(
 
         heading(ui, "預設 shell");
         let machines = shown.vms.list().iter().map(|machine| Shell::machine(&machine.name));
-        for shells in SHELLS.into_iter().chain(machines).collect::<Vec<_>>().chunks(2) {
+        let shells = SHELLS.into_iter().chain(shown.shells.iter().copied()).chain(machines);
+        for shells in shells.collect::<Vec<_>>().chunks(2) {
             for (&shell, at) in shells.iter().zip(halves(row(ui, ROW), GAP)) {
                 if choice(ui, at, shell.name, None, shell == settings.shell) {
                     changed.shell = shell;
                 }
             }
+        }
+        for &shell in &settings.programs {
+            let at = row(ui, ROW);
+            let remove = at.with_min_x(at.right() - 56.0);
+            let at = at.with_max_x(remove.left() - GAP);
+            ui.painter().rect_filled(at, ROUND, background);
+            let response = button_as(ui, program_id(shell), at, "", None, shell == settings.shell, hover);
+            let color = if shell == settings.shell || response.contains_pointer() { BRIGHT } else { MUTED };
+            write(ui, at.shrink2(vec2(12.0, 0.0)), shell.name, color);
+            hint(ui, &response, || shell.program.into());
+            if response.clicked() {
+                changed.shell = shell;
+            }
+            if offer(ui, settings.theme, remove_id(shell), remove, "移除", false, true) {
+                changed.programs.retain(|program| *program != shell);
+                if changed.shell == shell {
+                    changed.shell = SHELLS[0];
+                }
+            }
+        }
+        let at = row(ui, ROW);
+        if choice(ui, at, "選擇其他程式", None, false) {
+            action = Some(Action::ChooseShell);
         }
 
         heading(ui, "字型");
@@ -844,24 +904,23 @@ fn settings(
 
         heading(ui, "虛擬機");
         let at = row(ui, ROW);
-        if choice(ui, at, "虛擬機功能", Some(if settings.vms { "開" } else { "關" }), settings.vms) {
+        if !settings.vms && shown.vms.work(ITSELF).is_some() {
+            let inside = at.shrink2(vec2(12.0, 0.0));
+            ui.painter().rect_filled(at, ROUND, background);
+            ui.painter().text(inside.left_center(), Align2::LEFT_CENTER, "虛擬機功能", regular(), DIM);
+            ui.painter().text(inside.right_center(), Align2::RIGHT_CENTER, "關", regular(), DIM);
+        } else if choice(ui, at, "虛擬機功能", Some(if settings.vms { "開" } else { "關" }), settings.vms) {
             changed.vms = !settings.vms;
         }
         if settings.vms {
-            let at = row(ui, ROW);
-            if choice(ui, at, "vm.exe 的位置", Some("選擇檔案"), false) {
-                action = Some(Action::Vm(Order::Program));
+            action = vms::programs(ui, shown).map(Action::Vm).or(action.take());
+            if shown.vms.problem.is_none() {
+                let at = row(ui, ROW);
+                if choice(ui, at, "管理虛擬機", None, false) {
+                    action = Some(Action::Show(Some(Panel::Machines)));
+                }
             }
-            let at = row(ui, 20.0);
-            match &shown.vms.problem {
-                Some(problem) => write(ui, at, problem, WRONG),
-                None => write_end(ui, at, &crate::vms::program().to_string_lossy(), MUTED),
-            }
-            let at = row(ui, ROW);
-            if choice(ui, at, "管理虛擬機", None, false) {
-                action = Some(Action::Show(Some(Panel::Machines)));
-            }
-        } else {
+        } else if !vms::news(ui, shown.vms) {
             let at = row(ui, 20.0);
             ui.painter().text(at.min, Align2::LEFT_TOP, "用 vm.exe 開 Ubuntu 虛擬機。關掉不會刪除。", regular(), MUTED);
         }
@@ -927,6 +986,14 @@ fn button_id(text: &str, value: Option<&str>) -> Id {
     Id::new(("button", text, value.is_some()))
 }
 
+fn program_id(shell: Shell) -> Id {
+    Id::new(("program", shell.program))
+}
+
+fn remove_id(shell: Shell) -> Id {
+    Id::new(("remove", shell.program))
+}
+
 fn step_id(name: &str, sign: &str) -> Id {
     Id::new((name, sign))
 }
@@ -934,6 +1001,15 @@ fn step_id(name: &str, sign: &str) -> Id {
 /// Returns whether it was clicked. `value` is shown at the right, `on` marks the choice in use.
 fn button(ui: &mut Ui, area: Rect, text: &str, value: Option<&str>, on: bool, hover: Color32) -> bool {
     button_as(ui, button_id(text, value), area, text, value, on, hover).clicked()
+}
+
+/// A button on a background of its own. Returns whether it was clicked, which does nothing if it is not `usable`.
+fn offer(ui: &mut Ui, theme: &Theme, id: Id, area: Rect, text: &str, on: bool, usable: bool) -> bool {
+    ui.painter().rect_filled(area, ROUND, color(theme.background));
+    if !usable {
+        ui.painter().text(area.center(), Align2::CENTER_CENTER, text, regular(), DIM);
+    }
+    usable && button_as(ui, id, area, text, None, on, hover_color(theme)).clicked()
 }
 
 fn button_as(ui: &mut Ui, id: Id, area: Rect, text: &str, value: Option<&str>, on: bool, hover: Color32) -> Response {
@@ -981,6 +1057,7 @@ mod tests {
     use super::popup::menu_id;
     use super::vms::id;
     use super::*;
+    use crate::shell::{CMD, GIT_BASH};
     use crate::shortcuts::Chord;
     use crate::vms::{Field, Machine, New, Port, Power, Size};
     use egui::{Modifiers, PointerButton};
@@ -997,6 +1074,7 @@ mod tests {
         active: usize,
         panel: Option<Panel>,
         vms: Vms,
+        shells: Vec<Shell>,
         question: Option<Question>,
         hosts: Vec<String>,
         files: Option<Files>,
@@ -1014,7 +1092,7 @@ mod tests {
 
     impl Rig {
         fn new(tabs: usize, panel: Option<Panel>, settings: Settings) -> Self {
-            let bar = Bar::new(crate::screen::Screen::new(1.0, &settings).unwrap().font(), 1.0);
+            let bar = Bar::new(crate::screen::Screen::new(1.0, &settings).unwrap().font());
             let mut rig = Self {
                 bar,
                 settings,
@@ -1022,6 +1100,7 @@ mod tests {
                 active: 0,
                 panel,
                 vms: Vms::default(),
+                shells: Vec::new(),
                 question: None,
                 hosts: vec!["web".into(), "db-1".into(), "db-2".into()],
                 files: None,
@@ -1048,6 +1127,7 @@ mod tests {
                 font: "",
                 panel: self.panel,
                 vms: &self.vms,
+                shells: &self.shells,
                 recording: None,
                 hosts: Some(&self.hosts),
                 files: self.files.as_ref().map(|files| (files, 300.0)),
@@ -1143,11 +1223,34 @@ mod tests {
     fn a_question_blocks_everything_else() {
         let mut rig = Rig::new(2, Some(Panel::Settings), Settings::default());
         let (title, text) = ("要關閉嗎？".into(), "有程式在執行\n\n1".into());
-        rig.question = Some(Question { title, text, yes: "關閉" });
+        rig.question = Some(Question { title, text, yes: "關閉", ..Question::default() });
         assert_eq!(rig.click(Id::new(("tab", 1)), LEFT), None);
         assert_eq!(rig.click(step_id("文字大小", "+"), LEFT), None);
         assert_eq!(rig.choose("取消", None), Some(Action::Answer(false)));
         assert_eq!(rig.choose("關閉", None), Some(Action::Answer(true)));
+    }
+
+    #[test]
+    fn a_question_can_offer_two_ways_and_say_what_went_wrong() {
+        let mut rig = Rig::new(2, None, Settings::default());
+        for problem in ["", "下載失敗：無法連到 GitHub（12029），而且這段話長到一行放不下，要接到下一行才看得完"]
+        {
+            rig.question = Some(Question {
+                title: "需要 vm.exe 才能使用虛擬機".into(),
+                text: "one\ntwo".into(),
+                yes: "下載 vm.exe",
+                other: Some("設定 vm.exe 路徑"),
+                problem: problem.into(),
+            });
+            rig.draw();
+            assert_eq!(rig.choose("設定 vm.exe 路徑", None), Some(Action::Other));
+            assert_eq!(rig.choose("取消", None), Some(Action::Answer(false)));
+            assert_eq!(rig.choose("下載 vm.exe", None), Some(Action::Answer(true)));
+            let place = |name| rig.bar.egui.read_response(button_id(name, None)).unwrap().rect;
+            let [no, other, yes] = ["取消", "設定 vm.exe 路徑", "下載 vm.exe"].map(place);
+            assert!(no.right() < other.left() && other.right() < yes.left(), "side by side");
+            assert!(yes.right() - no.left() <= DIALOG - 48.0, "inside of the dialog");
+        }
     }
 
     #[test]
@@ -1379,6 +1482,41 @@ mod tests {
         assert!(content.all(|&pixel| pixel == 0), "painted over the terminal");
     }
 
+    #[test]
+    fn shells_that_are_there_and_programs_of_the_user_can_be_opened_and_be_the_default() {
+        let long = "a program with a name that is much too long for the menu and the settings";
+        let programs = vec![Shell::chosen(long, r"D:\a\nu.exe"), Shell::chosen("設定", r"D:\b\設定.exe")];
+        let old = Settings { programs: programs.clone(), ..Settings::default() };
+        let mut rig = Rig::new(1, Some(Panel::Settings), old.clone());
+        rig.shells = vec![GIT_BASH, CMD];
+        rig.draw();
+        let to = |shell| Some(Action::Change(Settings { shell, ..old.clone() }));
+        assert_eq!(rig.choose("Git Bash", None), to(GIT_BASH));
+        for shell in &programs {
+            assert_eq!(rig.click(program_id(*shell), LEFT), to(*shell));
+        }
+        assert_eq!(rig.choose("選擇其他程式", None), Some(Action::ChooseShell));
+        for (name, shell) in
+            [("命令提示字元", CMD), (programs[0].program, programs[0]), (programs[1].program, programs[1])]
+        {
+            assert_eq!(rig.choose(CHEVRON, None), None);
+            assert_eq!(rig.click(menu_id(name), LEFT), Some(Action::Open(shell)));
+        }
+        assert_eq!(rig.choose(CHEVRON, None), None);
+        assert_eq!(rig.click(menu_id("設定"), LEFT), Some(Action::Run(Command::Settings)), "not the program");
+    }
+
+    #[test]
+    fn wsl_is_the_default_after_the_program_that_was_is_removed() {
+        let programs = vec![Shell::chosen("a", r"D:\a.exe"), Shell::chosen("b", r"D:\b.exe")];
+        let old = Settings { shell: programs[0], programs: programs.clone(), ..Settings::default() };
+        let mut rig = Rig::new(1, Some(Panel::Settings), old.clone());
+        for (removed, left, shell) in [(0, 1, SHELLS[0]), (1, 0, programs[0])] {
+            let new = Settings { shell, programs: vec![programs[left]], ..old.clone() };
+            assert_eq!(rig.click(remove_id(programs[removed]), LEFT), Some(Action::Change(new)));
+        }
+    }
+
     fn machine(name: &str, power: Power) -> Machine {
         let size = Size { cpus: 2, memory: 2048, disk: 20 };
         Machine { name: name.into(), power, size, used: 4.4, drive: String::new(), resized: false }
@@ -1393,7 +1531,6 @@ mod tests {
         rig.settings = on.clone();
         rig.vms.machines = Some(vec![machine("dev", Power::On), machine("old", Power::Off)]);
         rig.draw();
-        assert_eq!(rig.choose("vm.exe 的位置", Some("")), Some(Action::Vm(Order::Program)));
         assert_eq!(rig.choose("管理虛擬機", None), Some(Action::Show(Some(Panel::Machines))));
         let dev = Shell::machine("dev");
         assert_eq!(rig.choose("dev", None), Some(Action::Change(Settings { shell: dev, ..on })));
@@ -1403,6 +1540,53 @@ mod tests {
             assert_eq!(rig.choose(CHEVRON, None), None);
             assert_eq!(rig.click(menu_id(name), LEFT), Some(action));
         }
+    }
+
+    #[test]
+    fn a_vm_that_is_gone_can_be_downloaded_or_chosen_again() {
+        let act = |order| Some(Action::Vm(order));
+        for panel in [Panel::Settings, Panel::Machines] {
+            let mut rig = Rig::new(1, Some(panel), Settings { vms: true, ..Settings::default() });
+            let there = |rig: &mut Rig, what: &str| {
+                (0..2).for_each(|_| assert_eq!(rig.draw(), None));
+                rig.bar.egui.read_response(id("", what)).is_some()
+            };
+            assert!(!there(&mut rig, "下載"), "not before it is known whether that is needed");
+            rig.vms.problem = Some("找不到 vm.exe".into());
+            rig.draw();
+            assert_eq!(rig.click(id("", "下載"), LEFT), act(Order::Download));
+            assert_eq!(rig.click(id("", "路徑"), LEFT), act(Order::Program));
+            rig.vms.work = vec![(ITSELF.into(), "正在下載 vm.exe…".into())];
+            assert!(!there(&mut rig, "下載"), "not twice");
+            assert!(there(&mut rig, "路徑"), "a slow download is not the only way");
+        }
+    }
+
+    #[test]
+    fn the_user_changes_between_the_downloaded_vm_and_their_own() {
+        let mut rig = Rig::new(1, Some(Panel::Settings), Settings { vms: true, ..Settings::default() });
+        let act = |order| Some(Action::Vm(order));
+        (rig.vms.machines, rig.vms.downloaded) = (Some(Vec::new()), Some("0.1.0".into()));
+        rig.draw();
+        assert_eq!(rig.click(id("", "下載"), LEFT), None, "it is in use");
+        assert_eq!(rig.click(id("", "路徑"), LEFT), act(Order::Program));
+        rig.settings.vm_program = r"D:\vm.exe".into();
+        rig.draw();
+        assert_eq!(rig.click(id("", "下載"), LEFT), act(Order::Download));
+        assert_eq!(rig.click(id("", "路徑"), LEFT), act(Order::Program), "another one");
+    }
+
+    #[test]
+    fn machines_cannot_be_turned_on_twice_while_vm_is_downloaded() {
+        let mut rig = Rig::new(1, Some(Panel::Settings), Settings::default());
+        rig.vms.work = vec![(ITSELF.into(), "正在下載 vm.exe…".into())];
+        (0..2).for_each(|_| assert_eq!(rig.draw(), None));
+        assert!(rig.bar.egui.read_response(button_id("虛擬機功能", Some(""))).is_none());
+        rig.vms.work.clear();
+        rig.vms.failed = Some((ITSELF.into(), "下載 vm.exe 失敗：x".into()));
+        rig.draw();
+        let on = Settings { vms: true, ..Settings::default() };
+        assert_eq!(rig.choose("虛擬機功能", Some("")), Some(Action::Change(on)), "again");
     }
 
     #[test]
@@ -1452,16 +1636,26 @@ mod tests {
     }
 
     #[test]
-    fn a_new_machine_needs_a_name_that_is_free() {
+    fn a_new_machine_needs_names_that_are_right_and_free() {
         let mut rig = Rig::new(1, Some(Panel::Machines), Settings { vms: true, ..Settings::default() });
         rig.vms.machines = Some(vec![machine("dev", Power::On)]);
         rig.draw();
         assert_eq!(rig.click(id("", "新增"), LEFT), Some(Action::Vm(Order::Plan(Some(New::default())))));
-        for (name, right) in [("", false), ("dev", false), ("Dev", false), ("helper", false), ("dev-2", true)] {
-            rig.vms.new = Some(New { name: name.into(), ..New::default() });
+        for (name, user, right) in [
+            ("dev", "", false),
+            ("Dev", "", false),
+            ("helper", "", false),
+            ("", "Me", false),
+            ("", "2me", false),
+            ("", "-me", false),
+            ("dev-2", "my_name-2", true),
+            ("", "", true),
+        ] {
+            rig.vms.new = Some(New { name: name.into(), user: user.into(), ..New::default() });
             (0..2).for_each(|_| assert_eq!(rig.draw(), None));
-            assert_eq!(rig.bar.egui.read_response(id("", "建立")).is_some(), right, "{name}");
+            assert_eq!(rig.bar.egui.read_response(id("", "建立")).is_some(), right, "{name} {user}");
         }
+        assert_eq!(rig.click(id("", "使用者"), LEFT), Some(Action::Vm(Order::Type(Some(Field::User)))));
         assert_eq!(rig.click(id("", "建立"), LEFT), Some(Action::Vm(Order::Make)));
         assert_eq!(rig.click(id("", "取消"), LEFT), Some(Action::Vm(Order::Plan(None))));
     }

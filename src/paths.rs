@@ -6,13 +6,13 @@ use crate::shell::{Shell, WSL};
 
 /// What to type for a file that Windows knows by this path. `drive` is the one of the virtual machine.
 pub fn typed(path: &str, shell: Shell, drive: &str) -> String {
-    let linux = if shell.is_linux() { linux(path, shell, drive) } else { None };
+    let linux = if shell.is_unix() { linux(path, shell, drive) } else { None };
     quoted(linux.as_deref().unwrap_or(path), shell)
 }
 
-/// Pasted text for a shell of Linux, if it is nothing but paths of Windows, one on each line.
+/// Pasted text for a shell that writes paths as Linux does, if it is nothing but paths of Windows, one on each line.
 pub fn pasted(text: &str, shell: Shell, drive: &str) -> Option<String> {
-    if !shell.is_linux() || text.trim().is_empty() {
+    if !shell.is_unix() || text.trim().is_empty() {
         return None;
     }
     let paths = text.trim().lines().map(|line| {
@@ -26,15 +26,19 @@ pub fn pasted(text: &str, shell: Shell, drive: &str) -> Option<String> {
     Some(paths.collect::<Option<Vec<_>>>()?.join(" "))
 }
 
-/// Where Linux finds a file of Windows, with the default place for the drives. A virtual machine has only C:.
+/// Where Linux finds a file of Windows, with the default place for the drives. A virtual machine has only C:. Git Bash
+/// has all of Windows.
 fn linux(path: &str, shell: Shell, own: &str) -> Option<String> {
     let (start, rest) = if let Some((drive, rest)) = path.split_once(':') {
         let [letter @ (b'a'..=b'z' | b'A'..=b'Z')] = drive.as_bytes() else { return None };
         match letter.to_ascii_lowercase() as char {
             _ if own.trim_end_matches(':').eq_ignore_ascii_case(drive) => (String::new(), rest),
+            letter if shell.is_git_bash() => (format!("/{letter}"), rest),
             letter if letter == 'c' || shell == WSL => (format!("/mnt/{letter}"), rest),
             _ => return None,
         }
+    } else if shell.is_git_bash() && path.starts_with(r"\\") {
+        ("/".into(), &path[1..])
     } else {
         let (server, rest) = path.strip_prefix(r"\\")?.split_once('\\')?;
         let wsl = ["wsl.localhost", "wsl$"].iter().any(|name| server.eq_ignore_ascii_case(name));
@@ -45,11 +49,15 @@ fn linux(path: &str, shell: Shell, own: &str) -> Option<String> {
 }
 
 pub fn quoted(path: &str, shell: Shell) -> String {
-    let (others, quote) = if shell.is_linux() { ("/._-+,:@%=", r"'\''") } else { (r"\/._-+:", "''") };
+    let others = if shell.is_unix() { "/._-+,:@%=" } else { r"\/._-+:" };
     if path.chars().all(|c| c.is_alphanumeric() || others.contains(c)) {
         return path.into();
     }
-    format!("'{}'", path.replace('\'', quote))
+    if shell.is_unix() || shell.is_powershell() {
+        let quote = if shell.is_unix() { r"'\''" } else { "''" };
+        return format!("'{}'", path.replace('\'', quote));
+    }
+    format!("\"{path}\"")
 }
 
 /// The folder that a file or a folder is in. The outermost one is in itself.
@@ -70,7 +78,7 @@ pub fn join(folder: &str, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::POWERSHELL;
+    use crate::shell::{CMD, GIT_BASH, POWERSHELL, POWERSHELL_7};
 
     #[test]
     fn paths_of_windows_are_typed_as_the_shell_knows_them() {
@@ -82,7 +90,24 @@ mod tests {
             (r"\\server\share\x", r"'\\server\share\x'", r"\\server\share\x"),
         ] {
             assert_eq!((typed(path, WSL, "").as_str(), typed(path, POWERSHELL, "").as_str()), (wsl, powershell));
+            assert_eq!(typed(path, POWERSHELL_7, ""), powershell);
         }
+    }
+
+    #[test]
+    fn the_other_shells_of_windows_have_paths_and_quotes_of_their_own() {
+        let nu = Shell::chosen("nu", r"D:\nu.exe");
+        for (path, git_bash, others) in [
+            (r"C:\Users\me\a.txt", "/c/Users/me/a.txt", r"C:\Users\me\a.txt"),
+            (r"D:\中文 資料\it's", r"'/d/中文 資料/it'\''s'", r#""D:\中文 資料\it's""#),
+            (r"C:\a&b", "'/c/a&b'", r#""C:\a&b""#),
+            (r"\\server\share\x", "//server/share/x", r"\\server\share\x"),
+        ] {
+            assert_eq!(typed(path, GIT_BASH, ""), git_bash);
+            assert_eq!((typed(path, CMD, "").as_str(), typed(path, nu, "").as_str()), (others, others));
+        }
+        assert_eq!(super::pasted("\"C:\\a b\"", GIT_BASH, "").as_deref(), Some("'/c/a b'"));
+        assert_eq!(super::pasted(r"C:\a", CMD, ""), None);
     }
 
     #[test]

@@ -67,6 +67,15 @@ pub fn open(url: &str) {
     eprintln!("{url}");
 }
 
+/// Let the programs that the terminal starts open a window in front of ours.
+pub fn let_windows_come_to_front() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+        unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

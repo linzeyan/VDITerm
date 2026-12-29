@@ -415,6 +415,7 @@ mod tests {
             rig.wait_for("/tmp", false);
             rig.line("trap 'stty size' WINCH; stty size");
             rig.wait("the first size", |rig| rig.text().contains("24 80"));
+            rig.wait_for("/tmp", false);
             let _ = rig.pty.send(Msg::Resize(WindowSize { num_lines: 30, num_cols: 132, ..SIZE }));
             rig.wait("the new size", |rig| rig.text().contains("30 132"));
         }

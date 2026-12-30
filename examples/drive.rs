@@ -2008,10 +2008,22 @@ mod windows {
         click(hwnd, more.0, more.1);
         wait(600);
         shot(hwnd, "again");
-        click(hwnd, right - 106, 428);
+        // As an editor of Windows saves it.
+        let script = format!("{shots}\\init it.sh");
+        std::fs::write(&script, "pwd >ran-in\r\n").unwrap();
+        click(hwnd, right - 180, 428);
+        slowly(&|| !asking(child.id()).1.is_null());
+        choose_file(asking(child.id()), &script);
+        let ran = slowly(&|| read("ran-in") == in_wsl(shots));
+        checks.check("an init script runs in a machine that is there, in its own folder", ran);
+        shot(hwnd, "init-script");
+        click(hwnd, right - 106, 466);
         shot(hwnd, "asks-before-it-deletes");
         key(hwnd, '\n');
-        checks.check("a machine can be deleted", slowly(&|| list() == "[]"));
+        wait(2000);
+        checks.check("Enter does not delete a machine", list().contains(r#""name":"drive""#));
+        click(hwnd, middle.0 + 146, middle.1 + 50);
+        checks.check("a click does", slowly(&|| list() == "[]"));
         shot(hwnd, "deleted");
         vm(&["rm", "drive", "--yes"]);
         key(hwnd, '\x1b');

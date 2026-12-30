@@ -914,9 +914,9 @@ impl App {
         ) {
             return;
         }
-        if self.asking.is_some() {
+        if let Some((question, _)) = &self.asking {
             return match event.logical_key {
-                Key::Named(NamedKey::Enter) => self.answer(event_loop, true),
+                Key::Named(NamedKey::Enter) if !question.destroys => self.answer(event_loop, true),
                 Key::Named(NamedKey::Escape) => self.answer(event_loop, false),
                 _ => {}
             };

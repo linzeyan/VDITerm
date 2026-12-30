@@ -15,13 +15,16 @@ use crate::bar::Question;
 use crate::session::Message;
 use crate::settings::Settings;
 use crate::shell::{Shell, WSL, in_machine, is_name};
-use crate::{App, Then, save, type_into, update};
+use crate::{App, Then, paths, save, type_into, update};
 
 /// In MB, of a new machine. A smaller one cannot start.
 pub const LEAST_MEMORY: u32 = 512;
 /// In GB, of a new machine.
 pub const LEAST_DISK: u32 = 5;
 pub const LARGEST_DISK: u32 = 1000;
+/// The title of the dialog for an init script, and which files it shows.
+const CHOOSE_SCRIPT: &str = "選擇初始化腳本";
+const SCRIPTS: &str = "bash 腳本\0*.sh\0所有檔案\0*.*\0";
 /// Of a new machine.
 pub const USER: &str = "dev";
 /// The systems that a new machine can have: what vm.exe calls it, its short and its full name, and how many MB it is.
@@ -122,6 +125,14 @@ pub fn run(machine: &str, args: &[&str]) -> Command {
     let mut command = command(&program());
     command.args(["run", machine]).args(args);
     command
+}
+
+/// What to type in a machine to run a script of Windows, the way vm.exe does it in a new one: without the line ends of
+/// Windows, and in the folder of the script.
+fn init(script: &str, machine: Shell, drive: &str) -> Option<String> {
+    let script = paths::linux(script, machine, drive)?;
+    let [folder, name] = [paths::parent(&script), script.rsplit('/').next()?].map(|path| paths::quoted(path, machine));
+    Some(format!(r"cd {folder} && sed 's/\r$//' <{name} >/tmp/vm-init.sh && bash /tmp/vm-init.sh"))
 }
 
 /// Starts the machine, and makes it first if it is new. Does not say yet what to run there.
@@ -292,7 +303,9 @@ impl Notice {
             ("error", NO_QEMU) => "還沒有 QEMU".into(),
             ("error", "qemu") => format!("QEMU 沒有準備好：{first}"),
             ("error", "download") => format!("下載 Linux 失敗：{first}"),
-            ("error", "init") => format!("初始化腳本失敗，{machine} 還留著：{first}"),
+            ("error", "init") => {
+                format!("初始化腳本失敗，{machine} 還留著。改好後在它的「調整」裡再執行一次：{first}")
+            }
             ("error", "interrupted") => format!("{machine} 還沒開好就被關掉了"),
             ("error", "still on") => format!("{machine} 過了 90 秒還沒關機"),
             ("error", "lost") => format!("和 {machine} 的連線斷了，它可能已經關機"),
@@ -348,9 +361,10 @@ pub enum Answer {
     NoQemu,
     /// Updating vm.exe ended. Why it is still too old, if so.
     Updated(Option<String>),
-    /// The user chose vm.exe, the script for a new machine, or QEMU and what is waiting for that.
+    /// The user chose vm.exe, the script for a new machine or for this one, or QEMU and what is waiting for that.
     Program(PathBuf),
     Script(PathBuf),
+    Init(String, PathBuf),
     Qemu(PathBuf, Vec<Later>),
 }
 
@@ -425,6 +439,8 @@ pub enum Order {
     /// Fill in what a new machine should be, or do not make one.
     Plan(Option<New>),
     Script,
+    /// Choose a script and run it in a machine that is there.
+    Init(String),
     Make,
     Type(Option<Field>),
     AddPort,
@@ -614,6 +630,7 @@ impl App {
             yes: "下載 vm.exe",
             other: Some("設定 vm.exe 路徑"),
             problem,
+            ..Question::default()
         };
         self.ask(question, Then::GetVm);
     }
@@ -643,6 +660,7 @@ impl App {
                     yes: "下載",
                     other: Some("設定路徑"),
                     problem,
+                    ..Question::default()
                 };
                 self.ask(question, Then::GetQemu);
             }
@@ -740,8 +758,10 @@ impl App {
             Order::Cut(name) => self.ask_to_cut(name),
             Order::Delete(name) => {
                 let title = format!("要刪除 {name} 嗎？");
-                let text = "虛擬機和裡面所有的檔案都會刪掉，沒有辦法復原。".into();
-                self.ask(Question { title, text, yes: "刪除", ..Question::default() }, Then::Delete(name));
+                let text = "虛擬機和裡面所有的檔案都會刪掉，沒有辦法復原。\n要用滑鼠按「刪除」，按 Enter 不會刪。";
+                let question =
+                    Question { title, text: text.into(), yes: "刪除", destroys: true, ..Question::default() };
+                self.ask(question, Then::Delete(name));
             }
             Order::Think(size) => vms.size = Some(size),
             Order::Resize => {
@@ -755,7 +775,10 @@ impl App {
                 vms.typing = new.is_some().then_some(typing);
                 vms.new = new;
             }
-            Order::Script => self.choose_file("選擇初始化腳本", "bash 腳本\0*.sh\0所有檔案\0*.*\0", Answer::Script),
+            Order::Script => self.choose_file(CHOOSE_SCRIPT, SCRIPTS, Answer::Script),
+            Order::Init(name) => {
+                self.choose_file(CHOOSE_SCRIPT, SCRIPTS, move |path| Answer::Init(name, path));
+            }
             Order::Make => self.make(),
             Order::Type(field) => vms.typing = field,
             Order::AddPort => {
@@ -957,6 +980,18 @@ impl App {
                     new.script = path.to_string_lossy().into_owned();
                 }
             }
+            Answer::Init(name, path) => {
+                let shell = Shell::machine(&name);
+                let drive = self.vms.find(&name).map_or("", |machine| &machine.drive);
+                if let Some(command) = init(&path.to_string_lossy(), shell, drive) {
+                    if let Some(session) = self.open(shell, "") {
+                        session.first = Some(command + "\r");
+                    }
+                } else {
+                    let problem = "虛擬機看不到這個腳本，先把它複製到 C 槽，再選一次。";
+                    self.vms.failed = Some((name, problem.into()));
+                }
+            }
         }
         self.repaint_bar();
     }
@@ -1023,6 +1058,16 @@ mod tests {
         assert_eq!(say(r#"{"event":"error","text":"one\ntwo"}"#).as_deref(), Some("one"));
         let other = Notice::read("ssh: something");
         assert_eq!((other.failed(), other.say("dev").as_deref()), (true, Some("ssh: something")));
+    }
+
+    #[test]
+    fn a_script_runs_in_its_folder_if_the_machine_can_see_it() {
+        let typed = |path: &str| init(path, Shell::machine("dev"), "V:");
+        let run = r"sed 's/\r$//' <init.sh >/tmp/vm-init.sh && bash /tmp/vm-init.sh";
+        assert_eq!(typed(r"C:\a b\init.sh"), Some(format!("cd '/mnt/c/a b' && {run}")));
+        assert_eq!(typed(r"V:\init.sh"), Some(format!("cd / && {run}")));
+        assert!(typed(r"C:\$(x).sh").unwrap().contains("<'$(x).sh' "));
+        assert_eq!([r"D:\init.sh", r"\\server\share\init.sh"].map(typed), [None, None]);
     }
 
     #[test]

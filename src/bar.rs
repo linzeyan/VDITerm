@@ -51,6 +51,7 @@ const ROUND: f32 = 4.0;
 const ACCENT: Color32 = Color32::from_rgb(0x3b, 0x8e, 0xea);
 /// Behind white text.
 const AGREE: Color32 = Color32::from_rgb(0x24, 0x72, 0xc8);
+const DESTROY: Color32 = Color32::from_rgb(0xc4, 0x2b, 0x1c);
 const CLOSE: Color32 = Color32::from_rgb(0xe8, 0x11, 0x23);
 const BRIGHT: Color32 = Color32::WHITE;
 const MUTED: Color32 = Color32::from_rgb(0xb8, 0xb8, 0xb8);
@@ -143,6 +144,8 @@ pub struct Question {
     pub text: String,
     /// What the button to agree says.
     pub yes: &'static str,
+    /// Whether that cannot be undone. Then Enter does not agree, only a click does.
+    pub destroys: bool,
     /// What the button for another way to agree says.
     pub other: Option<&'static str>,
     /// What went wrong the last time, or nothing.
@@ -636,7 +639,7 @@ fn mark(state: State) -> Option<Mark> {
 fn ask(ui: &mut Ui, question: &Question, theme: &Theme) -> Option<Action> {
     const LINE: f32 = 20.0;
     const INSIDE: f32 = DIALOG - 48.0;
-    let &Question { ref title, ref text, yes: agree, other, ref problem } = question;
+    let &Question { ref title, ref text, yes: agree, destroys, other, ref problem } = question;
     let window = ui.ctx().content_rect();
     ui.interact(window, Id::new("behind"), Sense::click_and_drag());
     ui.painter().rect_filled(window, 0.0, Color32::from_black_alpha(120));
@@ -666,7 +669,8 @@ fn ask(ui: &mut Ui, question: &Question, theme: &Theme) -> Option<Action> {
     let other = other.map(|other| (other, place(other)));
     let no = place("取消");
     let agreed = ui.interact(yes, answer_id(agree), Sense::click());
-    let fill = if agreed.contains_pointer() { Color32::from_rgb(0x1f, 0x62, 0xac) } else { AGREE };
+    let fill = if destroys { DESTROY } else { AGREE };
+    let fill = if agreed.contains_pointer() { fill.lerp_to_gamma(Color32::BLACK, 0.15) } else { fill };
     ui.painter().rect_filled(yes, ROUND, fill);
     ui.painter().text(yes.center(), Align2::CENTER_CENTER, agree, regular(), BRIGHT);
     let refused = offer(ui, theme, answer_id("取消"), no, "取消", false, true);
@@ -1279,6 +1283,7 @@ mod tests {
                 yes: "下載 vm.exe",
                 other: Some("設定 vm.exe 路徑"),
                 problem: problem.into(),
+                ..Question::default()
             });
             rig.draw();
             assert_eq!(rig.click(answer_id("設定 vm.exe 路徑"), LEFT), Some(Action::Other));
@@ -1684,12 +1689,13 @@ mod tests {
         assert_eq!(rig.click(id("dev", "移除 8080"), LEFT), act(Order::RemovePort(8080)));
         assert!(rig.bar.egui.read_response(id("dev", "移除 80")).is_none(), "it comes and goes with its program");
         assert_eq!(rig.click(id("", "port"), LEFT), act(Order::Type(Some(Field::Port))));
+        assert_eq!(rig.click(id("dev", "執行初始化腳本"), LEFT), act(Order::Init("dev".into())));
         assert_eq!(rig.click(id("dev", "強制關機"), LEFT), act(Order::Cut("dev".into())));
         assert_eq!(rig.click(id("dev", "刪除"), LEFT), act(Order::Delete("dev".into())));
 
         rig.vms.work = vec![("dev".into(), "正在關機…".into())];
         (0..2).for_each(|_| assert_eq!(rig.draw(), None));
-        for what in ["關機", "套用", "刪除"] {
+        for what in ["關機", "套用", "執行初始化腳本", "刪除"] {
             assert!(rig.bar.egui.read_response(id("dev", what)).is_none(), "{what}");
         }
         assert!(rig.bar.egui.read_response(id("old", "開機")).is_some());

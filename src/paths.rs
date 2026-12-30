@@ -28,7 +28,7 @@ pub fn pasted(text: &str, shell: Shell, drive: &str) -> Option<String> {
 
 /// Where Linux finds a file of Windows, with the default place for the drives. A virtual machine has only C:. Git Bash
 /// has all of Windows.
-fn linux(path: &str, shell: Shell, own: &str) -> Option<String> {
+pub fn linux(path: &str, shell: Shell, own: &str) -> Option<String> {
     let (start, rest) = if let Some((drive, rest)) = path.split_once(':') {
         let [letter @ (b'a'..=b'z' | b'A'..=b'Z')] = drive.as_bytes() else { return None };
         match letter.to_ascii_lowercase() as char {

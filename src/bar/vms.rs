@@ -242,6 +242,10 @@ fn describe(ui: &mut Ui, shown: &Shown, machine: &Machine, field: &mut Rect, ord
     }
 
     ui.add_space(GAP);
+    let at = line(ui, ROW);
+    if act(ui, theme, id(name, "執行初始化腳本"), at, "執行初始化腳本", work.is_none()) {
+        *order = Some(Order::Init(name.clone()));
+    }
     let [cut, delete] = columns(line(ui, ROW));
     if act(ui, theme, id(name, "強制關機"), cut, "強制關機", on) {
         *order = Some(Order::Cut(name.clone()));

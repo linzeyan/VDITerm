@@ -1876,7 +1876,7 @@ mod windows {
         shot(hwnd, "needs-qemu");
         std::fs::write(format!("{shots}/qemu-other.zip"), "PK").unwrap();
         click(hwnd, middle.0 + 40, middle.1 + 50);
-        until(|| !asking(child.id()).1.is_null());
+        slowly(&|| !asking(child.id()).1.is_null());
         choose_file(asking(child.id()), &format!("{shots}\\qemu-other.zip"));
         checks.check("another zip is refused", asked());
         shot(hwnd, "wrong-qemu");

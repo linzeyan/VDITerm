@@ -1445,6 +1445,7 @@ mod windows {
             SendMessageW(field, WM_SETTEXT, 0, wide(path).as_ptr() as LPARAM);
             PostMessageW(asking, WM_COMMAND, IDOK as usize, 0);
         }
+        until(|| unsafe { IsWindow(asking) } == 0);
         sleep(Duration::from_secs(1));
     }
 

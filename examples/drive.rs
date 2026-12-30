@@ -1380,8 +1380,7 @@ mod windows {
         // As if the computer was switched off, and the program was gone afterwards.
         let _ = child.kill();
         let _ = child.wait();
-        wait(500);
-        std::fs::rename(place("my tools"), place("away")).expect("nobody uses it");
+        checks.soon("the program ends with it", || std::fs::rename(place("my tools"), place("away")).is_ok());
         let before = saved_tabs(program);
         let (child, _, hwnd, _) = start(program);
         focus(hwnd);

@@ -1,14 +1,31 @@
 //! Runs in WSL: gives the shell a terminal, and passes on what goes in and out. `build.rs` compiles it.
 
 use std::collections::VecDeque;
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, exit};
 use std::{env, ptr};
 
 const MOST: usize = 64 * 1024;
+
+/// What zsh reads first. It makes zsh say the same as bash does with `PROMPT_COMMAND` and `PS0`, which zsh does not know.
+const ZSHENV: &str = r#"
+if (( $+VDITERM_ZDOTDIR )); then
+    export ZDOTDIR=$VDITERM_ZDOTDIR
+    unset VDITERM_ZDOTDIR
+else
+    unset ZDOTDIR
+fi
+unset PROMPT_COMMAND PS0
+_vditerm_prompt() { printf '\e]133;D;%s\a\e]9;9;%s\a' $? "$PWD" >$TTY }
+_vditerm_start() { printf '\e]133;C\a' >$TTY }
+precmd_functions+=(_vditerm_prompt)
+preexec_functions+=(_vditerm_start)
+[[ ! -r ${ZDOTDIR-$HOME}/.zshenv ]] || source "${ZDOTDIR-$HOME}/.zshenv"
+"#;
 
 const TIOCSCTTY: i32 = 0x540e;
 const TIOCSWINSZ: i32 = 0x5414;
@@ -77,12 +94,28 @@ fn output<'a>(mut terminal: &File, buffer: &'a mut [u8]) -> &'a [u8] {
     &buffer[..size]
 }
 
-fn serve(size: Size, end: &str) -> io::Result<i32> {
+/// Let zsh look for its files in `folder`, a new one with only ours.
+fn prepare_zsh(zsh: &mut Command, folder: &str) -> io::Result<()> {
+    DirBuilder::new().mode(0o700).create(folder)?;
+    fs::write(format!("{folder}/.zshenv"), ZSHENV)?;
+    if let Some(theirs) = env::var_os("ZDOTDIR") {
+        zsh.env("VDITERM_ZDOTDIR", theirs);
+    }
+    zsh.env("ZDOTDIR", folder);
+    Ok(())
+}
+
+/// `folder` is a path that is free.
+fn serve(size: Size, end: &str, folder: &str) -> io::Result<i32> {
     let (mut terminal, shells) = terminal(&size)?;
     let program = env::var("SHELL").unwrap_or("/bin/sh".into());
     let mut command = Command::new(&program);
     command.arg0(format!("-{}", program.rsplit('/').next().unwrap_or_default()));
     command.env("TERM", "xterm-256color");
+    if program.ends_with("/zsh") {
+        // Without this it works, but does not say anything.
+        let _ = prepare_zsh(&mut command, folder);
+    }
     command.stdin(shells.try_clone()?).stdout(shells.try_clone()?).stderr(shells);
     unsafe { command.pre_exec(|| works(setsid()).and_then(|()| works(ioctl(0, TIOCSCTTY, 0)))) };
     let mut shell = command.spawn().map_err(|e| io::Error::other(format!("{program}: {e}")))?;
@@ -148,11 +181,14 @@ fn serve(size: Size, end: &str) -> io::Result<i32> {
 
 fn main() {
     let mut args = env::args();
-    let _ = fs::remove_file(args.next().unwrap_or_default());
+    let own = args.next().unwrap_or_default();
+    let _ = fs::remove_file(&own);
     let mut number = || args.next().and_then(|number| number.parse().ok()).unwrap_or(24);
     let size = Size { rows: number(), columns: number(), pixels: [0; 2] };
-    exit(serve(size, &args.next().unwrap_or_default()).unwrap_or_else(|e| {
+    let code = serve(size, &args.next().unwrap_or_default(), &own).unwrap_or_else(|e| {
         eprintln!("VDITerm: {e}");
         1
-    }))
+    });
+    let _ = fs::remove_dir_all(own);
+    exit(code)
 }

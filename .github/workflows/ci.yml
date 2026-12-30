@@ -41,7 +41,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: sudo apt-get install -y fonts-dejavu-core
+      - run: sudo apt-get install -y fonts-dejavu-core zsh
       - run: make test
       - run: make package
       - run: make unit

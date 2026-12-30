@@ -1757,7 +1757,7 @@ mod windows {
         sleep(Duration::from_millis(500));
         click(hwnd, button, 944);
         shot(hwnd, "question");
-        key(hwnd, '\n');
+        click(hwnd, area.right as isize / 2 + 146, area.bottom as isize / 2 + 50);
         let second = next(child, job);
         checks.check("with the same tabs and panes", saved_tabs(program) == tabs && tabs.contains("/usr/lib"));
         shot(second.1, "restarted");

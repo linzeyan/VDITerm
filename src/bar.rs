@@ -665,12 +665,12 @@ fn ask(ui: &mut Ui, question: &Question, theme: &Theme) -> Option<Action> {
     let yes = place(agree);
     let other = other.map(|other| (other, place(other)));
     let no = place("取消");
-    let agreed = ui.interact(yes, button_id(agree, None), Sense::click());
+    let agreed = ui.interact(yes, answer_id(agree), Sense::click());
     let fill = if agreed.contains_pointer() { Color32::from_rgb(0x1f, 0x62, 0xac) } else { AGREE };
     ui.painter().rect_filled(yes, ROUND, fill);
     ui.painter().text(yes.center(), Align2::CENTER_CENTER, agree, regular(), BRIGHT);
-    let refused = offer(ui, theme, button_id("取消", None), no, "取消", false, true);
-    let other = other.is_some_and(|(text, at)| offer(ui, theme, button_id(text, None), at, text, false, true));
+    let refused = offer(ui, theme, answer_id("取消"), no, "取消", false, true);
+    let other = other.is_some_and(|(text, at)| offer(ui, theme, answer_id(text), at, text, false, true));
     if other {
         return Some(Action::Other);
     }
@@ -986,6 +986,11 @@ fn button_id(text: &str, value: Option<&str>) -> Id {
     Id::new(("button", text, value.is_some()))
 }
 
+/// Not the same as of a button behind the question, or egui would take the two for one.
+fn answer_id(text: &str) -> Id {
+    Id::new(("answer", text))
+}
+
 fn program_id(shell: Shell) -> Id {
     Id::new(("program", shell.program))
 }
@@ -1226,8 +1231,19 @@ mod tests {
         rig.question = Some(Question { title, text, yes: "關閉", ..Question::default() });
         assert_eq!(rig.click(Id::new(("tab", 1)), LEFT), None);
         assert_eq!(rig.click(step_id("文字大小", "+"), LEFT), None);
-        assert_eq!(rig.choose("取消", None), Some(Action::Answer(false)));
-        assert_eq!(rig.choose("關閉", None), Some(Action::Answer(true)));
+        assert_eq!(rig.click(answer_id("取消"), LEFT), Some(Action::Answer(false)));
+        assert_eq!(rig.click(answer_id("關閉"), LEFT), Some(Action::Answer(true)));
+    }
+
+    #[test]
+    fn regression_fb20261230a_a_restart_is_agreed_to_while_the_settings_offer_it_too() {
+        let mut rig = Rig::new(1, Some(Panel::Settings), Settings::default());
+        rig.update = update::State::Installed("9.0.0".into());
+        rig.draw();
+        assert_eq!(rig.choose("重新啟動", None), Some(Action::Restart));
+        rig.question = Some(Question { yes: "重新啟動", ..Question::default() });
+        rig.draw();
+        assert_eq!(rig.click(answer_id("重新啟動"), LEFT), Some(Action::Answer(true)));
     }
 
     #[test]
@@ -1243,10 +1259,10 @@ mod tests {
                 problem: problem.into(),
             });
             rig.draw();
-            assert_eq!(rig.choose("設定 vm.exe 路徑", None), Some(Action::Other));
-            assert_eq!(rig.choose("取消", None), Some(Action::Answer(false)));
-            assert_eq!(rig.choose("下載 vm.exe", None), Some(Action::Answer(true)));
-            let place = |name| rig.bar.egui.read_response(button_id(name, None)).unwrap().rect;
+            assert_eq!(rig.click(answer_id("設定 vm.exe 路徑"), LEFT), Some(Action::Other));
+            assert_eq!(rig.click(answer_id("取消"), LEFT), Some(Action::Answer(false)));
+            assert_eq!(rig.click(answer_id("下載 vm.exe"), LEFT), Some(Action::Answer(true)));
+            let place = |name| rig.bar.egui.read_response(answer_id(name)).unwrap().rect;
             let [no, other, yes] = ["取消", "設定 vm.exe 路徑", "下載 vm.exe"].map(place);
             assert!(no.right() < other.left() && other.right() < yes.left(), "side by side");
             assert!(yes.right() - no.left() <= DIALOG - 48.0, "inside of the dialog");

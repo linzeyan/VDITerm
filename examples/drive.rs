@@ -1422,6 +1422,7 @@ mod windows {
         };
         let class = String::from_utf16_lossy(&class[..length as usize]);
         let wanted = if found.0 == 0 { class == "Edit" } else { pid == found.0 && class == "#32770" };
+        let wanted = wanted && unsafe { IsWindowVisible(hwnd) } != 0;
         if wanted {
             found.1 = hwnd;
         }

@@ -24,9 +24,10 @@ for what in "$@"; do
   mkdir -p "$WINDOWS" && mkdir "$own" || exit
   cp "$built/VDITerm.exe" "$built/examples/drive.exe" "$own"
   limit=170
-  [[ $what == machines ]] && limit=600 && cp build/vm.exe ../vm/build/qemu-*-windows-amd64.zip "$own"
+  watch=()
+  [[ $what == machines ]] && limit=600 && watch=(python3 "$PWD/../vm/e2e/watch.py" "$logs/handles.log") && cp build/vm.exe ../vm/build/qemu-*-windows-amd64.zip "$own"
   [[ $what == soak-* ]] && limit=$((${what#soak-} * 60 + 170))
-  (cd "$own" && timeout $limit ./drive.exe "$(wslpath -w "$own/VDITerm.exe")" "$(wslpath -w "$own")" "$what" >"$logs/$i.log" 2>&1; echo "exit $?" >>"$logs/$i.log") &
+  (cd "$own" && "${watch[@]}" timeout $limit ./drive.exe "$(wslpath -w "$own/VDITerm.exe")" "$(wslpath -w "$own")" "$what" >"$logs/$i.log" 2>&1; echo "exit $?" >>"$logs/$i.log") &
 done
 wait
 for own in "$WINDOWS"/drive-*; do

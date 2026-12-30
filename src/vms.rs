@@ -831,6 +831,9 @@ impl App {
     pub fn hear_notice(&mut self, id: usize, notice: Notice) {
         let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) else { return };
         let text = notice.say(session.shell.name);
+        if notice.event == "starting" {
+            session.new = None;
+        }
         if notice.outdated() && session.new.is_some() {
             self.update_vm(id);
         } else if notice.failed() {
@@ -839,6 +842,8 @@ impl App {
             if notice.code == NO_QEMU {
                 self.vms.waiting.push(Later::Pane(id));
                 self.ask_for_qemu(String::new());
+            } else if let Some(new) = session.new.take() {
+                self.vms.new.get_or_insert(new);
             }
         } else if notice.event == "warning" {
             self.vms.failed = Some(session.shell.name.into()).zip(text);

@@ -16,30 +16,46 @@ const FORM: &str = "";
 pub fn show(ui: &mut Ui, area: Rect, shown: &Shown, scroll: &mut (f32, f32), field: &mut Rect) -> Option<Action> {
     let (theme, vms) = (shown.settings.theme, shown.vms);
     let mut order = None;
-    let title = ("虛擬機", "關閉虛擬機".into());
-    let close = panel(ui, area, title, theme, scroll, |ui| {
+    let title = ("虛擬機", "關閉面板".into(), Some(with_keys("回到設定", shown.settings, Command::Settings)));
+    let left = panel(ui, area, title, theme, scroll, |ui| {
         if vms.problem.is_some() {
             order = programs(ui, shown);
-            return;
+            return None;
         }
         news(ui, vms);
-        let Some(machines) = &vms.machines else { return note(ui, 0.0, "正在讀取…", MUTED) };
+        let Some(machines) = &vms.machines else {
+            note(ui, 0.0, "正在讀取…", MUTED);
+            return None;
+        };
+        let open = (vms.shown.clone(), vms.new.is_some());
+        let before = ui.data_mut(|data| {
+            let last = data.get_temp_mut_or_default::<(Option<String>, bool)>(id(FORM, "open"));
+            std::mem::replace(last, open.clone())
+        });
+        let mut opened = None;
         if machines.is_empty() && vms.new.is_none() {
             note(ui, 0.0, "還沒有虛擬機。", MUTED);
         }
         for machine in machines {
-            card(ui, theme, |ui| describe(ui, shown, machine, field, &mut order));
+            let at = card(ui, theme, |ui| describe(ui, shown, machine, field, &mut order));
+            if before.0 != open.0 && open.0.as_ref() == Some(&machine.name) {
+                opened = Some(at);
+            }
         }
         if let Some(new) = &vms.new {
-            card(ui, theme, |ui| form(ui, shown, new, field, &mut order));
+            let at = card(ui, theme, |ui| form(ui, shown, new, field, &mut order));
+            if !before.1 {
+                opened = Some(at);
+            }
         } else {
             let at = row(ui, ROW);
             if offer(ui, theme, id(FORM, "新增"), at, "新增虛擬機", false, true) {
                 order = Some(Order::Plan(Some(New::default())));
             }
         }
+        opened
     });
-    if close { Some(Action::Show(None)) } else { order.map(Action::Vm) }
+    left.or(order.map(Action::Vm))
 }
 
 /// Which vm.exe is in use, and what else could be: the one that VDITerm downloads, or one of the user.
@@ -90,7 +106,7 @@ pub fn id(machine: &str, what: &str) -> Id {
     Id::new(("machine", machine, what))
 }
 
-fn card(ui: &mut Ui, theme: &Theme, content: impl FnOnce(&mut Ui)) {
+fn card(ui: &mut Ui, theme: &Theme, content: impl FnOnce(&mut Ui)) -> Rect {
     let behind = ui.painter().add(Shape::Noop);
     let top = ui.cursor().top();
     ui.add_space(GAP);
@@ -99,6 +115,7 @@ fn card(ui: &mut Ui, theme: &Theme, content: impl FnOnce(&mut Ui)) {
     let area = Rect::from_x_y_ranges(row(ui, 0.0).x_range(), top..=ui.cursor().top() - GAP);
     ui.painter().set(behind, Shape::rect_filled(area, 8.0, color(theme.background)));
     ui.add_space(GAP);
+    area
 }
 
 /// Room for the next line of a card.
@@ -147,8 +164,9 @@ fn describe(ui: &mut Ui, shown: &Shown, machine: &Machine, field: &mut Rect, ord
         None => Shape::circle_stroke(middle, 3.5, Stroke::new(1.5_f32, MUTED)),
     });
     let bold = FontId::new(TEXT, FontFamily::Name("bold".into()));
-    ui.painter().text(at.left_center() + vec2(18.0, 0.0), Align2::LEFT_CENTER, name, bold, BRIGHT);
-    ui.painter().text(at.right_center(), Align2::RIGHT_CENTER, power.name(), regular(), MUTED);
+    let state = ui.painter().text(at.right_center(), Align2::RIGHT_CENTER, power.name(), regular(), MUTED);
+    let room = ui.painter().with_clip_rect(at.with_max_x(state.left() - GAP).intersect(ui.clip_rect()));
+    room.text(at.left_center() + vec2(18.0, 0.0), Align2::LEFT_CENTER, name, bold, BRIGHT);
     let work = vms.work(name);
     if let Some(work) = work {
         note(ui, INSIDE, work, BRIGHT);
@@ -187,6 +205,9 @@ fn describe(ui: &mut Ui, shown: &Shown, machine: &Machine, field: &mut Rect, ord
     if wanted != *size {
         if on && (wanted.cpus, wanted.memory) != (size.cpus, size.memory) {
             note(ui, INSIDE, later, MUTED);
+        }
+        if wanted.disk != size.disk {
+            note(ui, INSIDE, "硬碟加大後不能再縮小。", MUTED);
         }
         let at = line(ui, ROW);
         if act(ui, theme, id(name, "套用"), at, "套用", work.is_none()) {

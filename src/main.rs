@@ -958,15 +958,16 @@ impl App {
         if let Some(field) = self.vms.typing {
             return self.vms_key(event_loop, field, &event.logical_key, commanding);
         }
+        let escape = event.logical_key == Key::Named(NamedKey::Escape) && command.is_none();
+        if escape && self.panel.is_some() && self.search.is_none() {
+            return self.show_panel(None);
+        }
         let Some((id, exited)) = self.focused().map(|s| (s.id, s.exited && !s.failed)) else { return };
         if exited && !self.vms.waits(id) {
             return self.close_all(event_loop, &[id]);
         }
         if command.is_some_and(|command| self.run(event_loop, command)) {
             return;
-        }
-        if event.logical_key == Key::Named(NamedKey::Escape) && self.panel.is_some() && self.search.is_none() {
-            return self.show_panel(None);
         }
         let (ctrl, shift, alt) = (self.modifiers.control_key(), self.modifiers.shift_key(), self.modifiers.alt_key());
         if self.search.is_some() {

@@ -1883,6 +1883,14 @@ mod windows {
         key(hwnd, '\x1b');
         checks.check("without QEMU the machines stay on", answered() && on());
         shot(hwnd, "settings-with-machines");
+        let place = || color(hwnd, right - 330, 366);
+        let settings_place = place();
+        click(hwnd, right - 180, 468);
+        checks.check("the settings lead to the machines", until(|| place() != settings_place));
+        shot(hwnd, "machines-from-the-settings");
+        click(hwnd, right - 328, 60);
+        checks.check("and back to the same place", until(|| place() == settings_place));
+        shot(hwnd, "back-in-the-settings");
         key(hwnd, '\x1b');
 
         click(hwnd, 220 + 55, 16);
@@ -1983,7 +1991,20 @@ mod windows {
         click(hwnd, 440 + 55, 16);
         shot(hwnd, "menu-with-a-machine");
         click(hwnd, 440 + 120, machines + 32);
-        wait(300);
+        wait(600);
+        click(hwnd, right - 180, 218);
+        "other\tgames".chars().for_each(|c| key(hwnd, c));
+        shot(hwnd, "a-user-that-linux-has");
+        let form = || color(hwnd, right - 330, 640);
+        let filled = form();
+        key(hwnd, '\n');
+        checks.check("the form is gone while the machine is made", until(|| form() != filled));
+        checks.check("and is back, as it was, when that fails", until(|| form() == filled));
+        shot(hwnd, "refused-user");
+        key(hwnd, 'x');
+        checks.check("any key closes that pane", until(|| !saved_tabs(program).contains("VM other")));
+        click(hwnd, right - 95, 622);
+        checks.check("the form can be cancelled", until(|| form() != filled));
         click(hwnd, more.0, more.1);
         wait(600);
         shot(hwnd, "again");
@@ -1993,6 +2014,9 @@ mod windows {
         checks.check("a machine can be deleted", slowly(&|| list() == "[]"));
         shot(hwnd, "deleted");
         vm(&["rm", "drive", "--yes"]);
+        key(hwnd, '\x1b');
+        shot(hwnd, "ended-without-the-panel");
+        checks.check("Esc closes the panel, not a pane that has ended", saved_tabs(program).contains("VM drive"));
 
         // Its panes have ended, and any key closes them.
         until(|| {

@@ -65,6 +65,7 @@ const HINT_FOR: Duration = Duration::from_secs(5);
 
 /// From the icon font that comes with Windows.
 const ADD: &str = "\u{e710}";
+const BACK: &str = "\u{e72b}";
 const CHEVRON: &str = "\u{e70d}";
 const CROSS: &str = "\u{e8bb}";
 const GEAR: &str = "\u{e713}";
@@ -205,9 +206,9 @@ pub struct Bar {
     textures: TexturesDelta,
     started: Instant,
     icons: Icons,
-    /// The panel that was open last, how far down it is scrolled, and how high it is.
-    panel: Option<Panel>,
-    scroll: (f32, f32),
+    /// The panel that was open last. Of each one, how far down it is scrolled, and how high it is.
+    panel: Panel,
+    scroll: [(f32, f32); 2],
     /// Where the list of files started, and how far down it is scrolled.
     files: (String, f32),
     /// The fonts to choose from, while that list is open.
@@ -263,8 +264,8 @@ impl Bar {
             textures: TexturesDelta::default(),
             started: Instant::now(),
             icons: Icons::new(),
-            panel: None,
-            scroll: (0.0, 0.0),
+            panel: Panel::Settings,
+            scroll: Default::default(),
             files: Default::default(),
             fonts: None,
             field: Rect::ZERO,
@@ -288,9 +289,9 @@ impl Bar {
         self.dirty = true;
     }
 
-    /// Move the settings or the list of files up or down by a distance in points.
+    /// Move the panel or the list of files up or down by a distance in points.
     pub fn scroll(&mut self, down: f32, files: bool) {
-        let place = if files { &mut self.files.1 } else { &mut self.scroll.0 };
+        let place = if files { &mut self.files.1 } else { &mut self.scroll[self.panel as usize].0 };
         *place = (*place + down).max(0.0);
         self.dirty = true;
     }
@@ -329,18 +330,17 @@ impl Bar {
         let gone = input.events.contains(&Event::PointerGone);
 
         let mut action = None;
-        let high = self.scroll.1;
+        let before = self.scroll;
         let out = self.egui.run_ui(input, |ui| {
             ui.data_mut(|data| data.insert_temp(Id::NULL, None::<(Rect, String)>));
             let (top, below) = ui.ctx().content_rect().split_top_bottom_at_y(HEIGHT);
             if let Some(panel) = shown.panel {
-                if self.panel.replace(panel) != Some(panel) {
-                    self.scroll.0 = 0.0;
-                }
+                self.panel = panel;
+                let scroll = &mut self.scroll[panel as usize];
                 let side = below.with_min_x(below.right() - PANEL);
                 let clicked = match panel {
-                    Panel::Settings => settings(ui, side, shown, &mut self.fonts, &mut self.scroll),
-                    Panel::Machines => vms::show(ui, side, shown, &mut self.scroll, &mut self.field),
+                    Panel::Settings => settings(ui, side, shown, &mut self.fonts, scroll),
+                    Panel::Machines => vms::show(ui, side, shown, scroll, &mut self.field),
                 };
                 action = action.take().or(clicked);
             }
@@ -383,7 +383,7 @@ impl Bar {
             }
         });
         // The scroll bar follows one frame after the height, and egui forgets a pointer that is gone in the next one.
-        self.dirty = self.scroll.1 != high || gone;
+        self.dirty = self.scroll != before || gone;
         let painted = (out.shapes, width, rows);
         let changed = std::mem::take(&mut self.stale) || painted != self.painted || !out.textures_delta.is_empty();
         self.painted = painted;
@@ -726,23 +726,37 @@ fn step(
     }
 }
 
-/// The frame of what is at the right of the window. Returns whether to close it.
+/// The frame of what is at the right of the window. `back` is what to say about the way to the settings, if there is one.
+/// `list` returns what has to be on screen now.
 fn panel(
     ui: &mut Ui,
     area: Rect,
-    (title, close): (&str, String),
+    (title, close, back): (&str, String, Option<String>),
     theme: &Theme,
     scroll: &mut (f32, f32),
-    list: impl FnOnce(&mut Ui),
-) -> bool {
+    list: impl FnOnce(&mut Ui) -> Option<Rect>,
+) -> Option<Action> {
+    let mut action = None;
     let hover = hover_color(theme);
     ui.painter().rect_filled(area, 0.0, strip_color(theme));
     let (top, below) = area.split_top_bottom_at_y(area.top() + 48.0);
     let font = FontId::proportional(18.0);
-    ui.painter().text(top.left_center() + vec2(20.0, 0.0), Align2::LEFT_CENTER, title, font, BRIGHT);
+    let left = if back.is_some() { 32.0 + ROW / 2.0 + GAP } else { 20.0 };
+    ui.painter().text(top.left_center() + vec2(left, 0.0), Align2::LEFT_CENTER, title, font, BRIGHT);
+    if let Some(back) = back {
+        let arrow = Rect::from_center_size(top.left_center() + vec2(32.0, 0.0), Vec2::splat(ROW));
+        let on_arrow = button_as(ui, button_id(BACK, None), arrow, BACK, None, false, hover);
+        hint(ui, &on_arrow, || back);
+        if on_arrow.clicked() {
+            action = Some(Action::Show(Some(Panel::Settings)));
+        }
+    }
     let cross = Rect::from_center_size(top.right_center() - vec2(32.0, 0.0), Vec2::splat(ROW));
     let on_cross = button_as(ui, button_id(CROSS, None), cross, CROSS, None, false, hover);
     hint(ui, &on_cross, || close);
+    if on_cross.clicked() {
+        action = Some(Action::Show(None));
+    }
 
     let inside = below.with_min_x(below.left() + 20.0);
     ui.scope_builder(UiBuilder::new().max_rect(inside), |ui| {
@@ -750,15 +764,21 @@ fn panel(
         let view = ScrollArea::vertical().scroll_source(ScrollSource::SCROLL_BAR).auto_shrink(false);
         let view = view.vertical_scroll_offset(scroll.0).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, GAP);
-            list(ui);
+            let wanted = list(ui);
             ui.add_space(20.0);
+            wanted
         });
         *scroll = (view.state.offset.y, view.content_size.y);
+        if let Some(wanted) = view.inner {
+            let (above, below) =
+                (wanted.top() - view.inner_rect.top(), wanted.bottom() + GAP - view.inner_rect.bottom());
+            scroll.0 += below.clamp(0.0, above.max(0.0));
+        }
     });
     if scroll.0 > 0.0 {
         ui.painter().hline(area.x_range(), below.top(), Stroke::new(1.0_f32, hover));
     }
-    on_cross.clicked()
+    action
 }
 
 fn settings(
@@ -955,12 +975,11 @@ fn settings(
         }
         let at = row(ui, 20.0);
         ui.painter().text(at.min, Align2::LEFT_TOP, "完全自願，不會解鎖任何功能。", regular(), MUTED);
+        None
     };
-    let title = ("設定", with_keys("關閉設定", settings, Command::Settings));
-    if panel(ui, area, title, settings.theme, scroll, list) {
-        action = Some(Action::Show(None));
-    }
-    action.or_else(|| (changed != *settings).then_some(Action::Change(changed)))
+    let title = ("設定", with_keys("關閉設定", settings, Command::Settings), None);
+    let left = panel(ui, area, title, settings.theme, scroll, list);
+    left.or(action).or_else(|| (changed != *settings).then_some(Action::Change(changed)))
 }
 
 /// Room for the next line of a panel.
@@ -1027,7 +1046,8 @@ fn button_as(ui: &mut Ui, id: Id, area: Rect, text: &str, value: Option<&str>, o
         ui.painter().rect_stroke(area, ROUND, Stroke::new(1.0_f32, ACCENT), StrokeKind::Inside);
     }
     let color = if on || pointed { BRIGHT } else { MUTED };
-    let font = if [ADD, CHEVRON, CROSS, REFRESH, UP].contains(&text) { FontId::proportional(12.0) } else { regular() };
+    let font =
+        if [ADD, BACK, CHEVRON, CROSS, REFRESH, UP].contains(&text) { FontId::proportional(12.0) } else { regular() };
     if let Some(value) = value {
         let inside = area.shrink2(vec2(12.0, 0.0));
         ui.painter().text(inside.left_center(), Align2::LEFT_CENTER, text, font.clone(), color);
@@ -1088,6 +1108,7 @@ mod tests {
         folds: bool,
         reopen: bool,
         update: update::State,
+        height: usize,
         pixels: Vec<u32>,
     }
 
@@ -1114,6 +1135,7 @@ mod tests {
                 folds: true,
                 reopen: true,
                 update: update::State::Unknown,
+                height: H,
                 pixels: vec![0; W * H],
             };
             assert_eq!(rig.draw(), None);
@@ -1143,7 +1165,7 @@ mod tests {
                 reopen: self.reopen,
                 update: &self.update,
             };
-            let (action, changed) = self.bar.update(&shown, 1.0, (W, H));
+            let (action, changed) = self.bar.update(&shown, 1.0, (W, self.height));
             if changed {
                 self.bar.paint(&mut self.pixels);
             }
@@ -1560,6 +1582,27 @@ mod tests {
     }
 
     #[test]
+    fn regression_fb20261230b_the_machines_lead_back_to_the_same_place_in_the_settings() {
+        let mut rig = Rig::new(1, Some(Panel::Settings), Settings { vms: true, ..Settings::default() });
+        rig.vms.machines = Some(Vec::new());
+        rig.height = 800;
+        rig.draw();
+        rig.bar.scroll(600.0, false);
+        rig.draw();
+        let place = |rig: &mut Rig| {
+            (0..2).for_each(|_| assert_eq!(rig.draw(), None));
+            rig.bar.egui.read_response(button_id("管理虛擬機", None)).expect("it is on screen").rect
+        };
+        let before = place(&mut rig);
+        assert_eq!(rig.choose("管理虛擬機", None), Some(Action::Show(Some(Panel::Machines))));
+        rig.panel = Some(Panel::Machines);
+        rig.draw();
+        assert_eq!(rig.choose(BACK, None), Some(Action::Show(Some(Panel::Settings))));
+        rig.panel = Some(Panel::Settings);
+        assert_eq!(place(&mut rig), before);
+    }
+
+    #[test]
     fn a_vm_that_is_gone_can_be_downloaded_or_chosen_again() {
         let act = |order| Some(Action::Vm(order));
         for panel in [Panel::Settings, Panel::Machines] {
@@ -1650,6 +1693,26 @@ mod tests {
             assert!(rig.bar.egui.read_response(id("dev", what)).is_none(), "{what}");
         }
         assert!(rig.bar.egui.read_response(id("old", "開機")).is_some());
+    }
+
+    #[test]
+    fn what_the_user_opens_is_on_screen_below_many_machines() {
+        let mut rig = Rig::new(1, Some(Panel::Machines), Settings { vms: true, ..Settings::default() });
+        let names = ["a", "b", "c", "d", "e"];
+        rig.vms.machines = Some(names.map(|name| machine(name, Power::Off)).into());
+        rig.height = 700;
+        let bottom = |rig: &mut Rig, name: &str, what: &str| {
+            (0..3).for_each(|_| assert_eq!(rig.draw(), None));
+            rig.bar.egui.read_response(id(name, what)).map(|button| button.rect.bottom())
+        };
+        assert!(bottom(&mut rig, "", "新增").is_some());
+        rig.vms.new = Some(New::default());
+        assert!(bottom(&mut rig, "", "建立").is_some_and(|y| y < 700.0));
+        rig.vms.new = None;
+        rig.bar.scroll(-1000.0, false);
+        assert!(bottom(&mut rig, "a", "打開").is_some_and(|y| y > 100.0), "the user can still scroll");
+        rig.vms.shown = Some("e".into());
+        assert!(bottom(&mut rig, "e", "刪除").is_some_and(|y| y < 700.0));
     }
 
     #[test]

@@ -85,7 +85,8 @@ fn zsh_tells_its_folder_and_when_it_is_busy() {
                 None => command.env_remove("ZDOTDIR"),
             };
         });
-        pane.until("\x1b]133;D;0\x07\x1b]9;9;/usr\x07");
+        pane.until("\x1b]133;D;0\x07\x1b]9;9;/usr\x07\x1b[?2004l");
+        pane.until("\x1b[?2004h");
         pane.line("cd '/usr/bin'; (exit 3)");
         pane.until("\x1b]133;C\x07");
         pane.until("\x1b]133;D;3\x07\x1b]9;9;/usr/bin\x07");

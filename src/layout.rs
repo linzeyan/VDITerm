@@ -4,7 +4,7 @@ use std::io;
 
 use crate::panes::Tree;
 use crate::settings;
-use crate::shell::Shell;
+use crate::shell::{Shell, is_near};
 
 #[derive(Debug, PartialEq)]
 pub struct Tab {
@@ -76,13 +76,16 @@ pub struct Saved {
     pub panes: Vec<(Shell, String)>,
 }
 
+/// Behind each folder. Versions up to 0.6.2 did not write it, and took folders of other computers from any output.
+const CHECKED: &str = "checked";
+
 /// One line for each tab, then its panes from left to right, with a line before every two that share a space.
 pub fn write(tabs: &[Tab], active: usize, pane: impl Fn(usize) -> (Shell, String)) -> String {
     fn lines(tree: &Tree, focus: usize, pane: &impl Fn(usize) -> (Shell, String), text: &mut String) {
         match tree {
             Tree::Pane(id) | Tree::Folded(id) => {
                 let (shell, folder) = pane(*id);
-                *text += &format!("pane\t{}\t{}\t{}\n", shell.saved(), *id == focus, one_line(&folder));
+                *text += &format!("pane\t{}\t{}\t{}\t{CHECKED}\n", shell.saved(), *id == focus, one_line(&folder));
             }
             Tree::Split { beside, share, halves } => {
                 *text += &format!("split\t{beside}\t{share}\n");
@@ -114,7 +117,9 @@ pub fn read(text: &str) -> Option<Saved> {
                 if focused == "true" {
                     *focus = panes.len();
                 }
-                panes.push((Shell::from_saved(shell)?, fields.next()?.into()));
+                let (shell, folder) = (Shell::from_saved(shell)?, fields.next()?);
+                let near = is_near(folder, fields.next() == Some(CHECKED));
+                panes.push((shell, if near { folder.into() } else { String::new() }));
                 Some(Tree::Pane(panes.len() - 1))
             }
             ("split", beside, share) => {
@@ -155,11 +160,28 @@ mod tests {
             Tab { tree, focus: 1, name: "後端 log".into() },
             Tab { tree: Tree::Pane(3), focus: 3, name: String::new() },
         ];
-        let folders = ["/home/me/中文 x", "", "C:\\tmp", "/"];
+        let folders = ["/home/me/中文 x", "", r"\\nas\work", "/"];
         let shells = [SHELLS[0], SHELLS[1], SHELLS[0], Shell::machine("dev")];
         let panes: Vec<_> = shells.into_iter().zip(folders.map(String::from)).collect();
         let text = write(&tabs, 1, |id| panes[id].clone());
         assert_eq!(read(&text), Some(Saved { tabs, active: 1, panes }));
+    }
+
+    /// They come back at the next start, before the user does anything.
+    #[test]
+    fn regression_fb20261231a_tabs_from_before_name_no_other_computer() {
+        let folder = |saved: &str| {
+            let text = format!("tab\ttrue\t\npane\tPowerShell\ttrue\t{saved}\n");
+            read(&text).unwrap().panes.remove(0).1
+        };
+        assert_eq!(
+            [r"\\h.example\s", "//h.example/s", r"\\?\UNC\h.example\s", r"\??\UNC\h.example\s"].map(folder),
+            [""; 4]
+        );
+        assert_eq!(
+            [r"C:\src", "/home/me", "", r"\\wsl$\Ubuntu"].map(folder),
+            [r"C:\src", "/home/me", "", r"\\wsl$\Ubuntu"]
+        );
     }
 
     #[test]

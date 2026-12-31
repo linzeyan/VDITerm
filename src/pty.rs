@@ -30,15 +30,15 @@ pub enum Inner {
 }
 
 impl Inner {
-    /// `task` is for a virtual machine that is not ready for a shell yet.
-    pub fn open(shell: Shell, folder: &str, task: Option<&Task>, size: WindowSize) -> io::Result<Self> {
+    /// `task` is for a virtual machine that is not ready for a shell yet, and `mark` for the prompt.
+    pub fn open(shell: Shell, folder: &str, task: Option<&Task>, size: WindowSize, mark: &str) -> io::Result<Self> {
         #[cfg(windows)]
         if shell.is_machine() {
             return Direct::new(crate::vms::shell(shell.name, folder, task), true, size).map(Self::Direct);
         }
         #[cfg(windows)]
         if shell == crate::shell::WSL {
-            let start = shell.start(folder);
+            let start = shell.start(folder, mark);
             let mut wsl = std::process::Command::new(shell.program);
             wsl.args(start.args).arg("-e").envs(start.env);
             if let Some(folder) = start.folder {
@@ -47,7 +47,7 @@ impl Inner {
             return Direct::new(wsl, false, size).map(Self::Direct);
         }
         let _ = task;
-        tty::new(&shell.options(folder)?, size, 0).map(Self::Console)
+        tty::new(&shell.options(folder, mark)?, size, 0).map(Self::Console)
     }
 
     /// For a pane whose shell cannot be started: a program that ends at once.
@@ -248,7 +248,7 @@ mod tests {
     use alacritty_terminal::term::test::TermSize;
 
     use crate::history::Rows;
-    use crate::shell::{CMD, SHELLS};
+    use crate::shell::{CMD, GIT_BASH, SHELLS};
 
     /// Sends the answers of the terminal back, as the window does.
     #[derive(Clone, Default)]
@@ -320,6 +320,13 @@ mod tests {
         fn line(&self, text: &str) {
             let _ = self.pty.send(Msg::Input(format!("{text}\r").into_bytes().into()));
         }
+
+        /// Until the next prompt.
+        fn run(&self, text: &str) {
+            self.report.lock().unwrap().prompt = false;
+            self.line(text);
+            self.wait(text, |rig| rig.report.lock().unwrap().prompt);
+        }
     }
 
     impl Drop for Rig {
@@ -330,16 +337,104 @@ mod tests {
 
     #[test]
     fn powershell_tells_its_folder_and_when_it_is_busy() {
-        let rig = Rig::new(Inner::open(SHELLS[1], "C:\\Windows", None, SIZE).unwrap());
+        let rig = Rig::new(Inner::open(SHELLS[1], "C:\\Windows", None, SIZE, "").unwrap());
         rig.wait_for("C:\\Windows", false);
         rig.line("cd C:\\Users; sleep 1");
         rig.wait_for("C:\\Windows", true);
         rig.wait_for("C:\\Users", false);
     }
 
+    /// The folder is a share of this computer, for which it needs no other one.
+    #[test]
+    fn a_shell_on_a_network_share_tells_its_folder_and_a_shown_file_does_not() {
+        let share = r"\\127.0.0.1\c$\Windows";
+        if std::fs::read_dir(share).is_err() {
+            return eprintln!("NOT TESTED: {share} needs the rights of an administrator");
+        }
+        for (shell, there) in [(SHELLS[1], share.to_string()), (GIT_BASH, share.replace('\\', "/"))] {
+            if crate::programs::find(shell).is_none() {
+                eprintln!("NOT TESTED: {} is not installed", shell.name);
+                continue;
+            }
+            let rig = Rig::new(Inner::open(shell, "C:\\Windows", None, SIZE, "0123;").unwrap());
+            rig.report.lock().unwrap().mark = "0123;".into();
+            rig.wait("prompt", |rig| rig.report.lock().unwrap().prompted);
+            rig.run(&format!("cd '{there}'"));
+            assert_eq!(rig.report.lock().unwrap().folder, there);
+            rig.run("cd C:/Users");
+            let text = std::env::temp_dir().join(format!("vditerm-{}.txt", std::process::id()));
+            std::fs::write(&text, format!("\x1b]9;9;{share}\x07{}", "line\n".repeat(20))).unwrap();
+            rig.line(&format!("cat '{}'; sleep 2", text.display()));
+            rig.wait("the file", |rig| rig.text().contains("line"));
+            let folder = rig.report.lock().unwrap().folder.replace('/', "\\");
+            assert_eq!(folder, r"C:\Users");
+            let _ = std::fs::remove_file(text);
+        }
+    }
+
+    /// What 「cd 到這裡」 types, read by the real shells. Each name has a command in it that makes a file.
+    #[test]
+    fn regression_fb20261231b_the_name_of_a_folder_is_not_a_command() {
+        let top = std::env::temp_dir().join(format!("vditerm-names-{}", std::process::id()));
+        let keys = "\u{7f}".repeat(100);
+        for (shell, run) in [(SHELLS[1], "ni HIT"), (CMD, "copy nul HIT"), (GIT_BASH, "touch HIT")] {
+            if crate::programs::find(shell).is_none() {
+                eprintln!("NOT TESTED: {} is not installed", shell.name);
+                continue;
+            }
+            let start = top.join(shell.program);
+            let quotes = ['\'', '‘', '’', '‚', '‛'].map(|quote| (format!("x{quote};{run};{quote}"), true));
+            let others = [
+                ("it's 中文 a‘b’c‚d‛e".into(), true),
+                (format!("x&{run}&rem x"), true),
+                (format!("x$({run})`{run}`"), true),
+                // Without them it is no folder that is there.
+                (format!("x{keys}{run}&rem ;#x"), shell == GIT_BASH),
+            ];
+            std::fs::create_dir_all(&start).unwrap();
+            let rig = Rig::new(Inner::open(shell, "C:\\Windows", None, SIZE, "").unwrap());
+            rig.wait("prompt", |rig| rig.report.lock().unwrap().prompted);
+            let to_drive = if shell.is_cmd() { "/d " } else { "" };
+            let back = format!("cd {to_drive}\"{}\"", start.display());
+            rig.run(&back);
+            for (name, reached) in quotes.into_iter().chain(others) {
+                let folder = start.join(&name);
+                std::fs::create_dir(&folder).unwrap();
+                rig.run(&format!("cd {to_drive}{}", crate::paths::typed(&folder.to_string_lossy(), shell, "")));
+                rig.run(&run.replace("HIT", "HERE"));
+                let made = start.join("HIT").exists() || folder.join("HIT").exists();
+                let there = folder.join("HERE").exists();
+                assert_eq!((made, there), (false, reached), "{name:?} in {}: {}", shell.name, rig.text());
+                rig.run(&back);
+            }
+            rig.run("cd C:/");
+        }
+        let _ = std::fs::remove_dir_all(top);
+    }
+
+    #[test]
+    fn regression_fb20261231d_only_a_shell_that_knows_pasted_text_keeps_that_on() {
+        use alacritty_terminal::term::TermMode;
+        let text = std::env::temp_dir().join(format!("vditerm-paste-{}.txt", std::process::id()));
+        std::fs::write(&text, "\x1b[?2004hshown\r\n").unwrap();
+        for (shell, show, knows) in [(SHELLS[1], "cat", false), (CMD, "type", false), (GIT_BASH, "cat", true)] {
+            if crate::programs::find(shell).is_none() {
+                eprintln!("NOT TESTED: {} is not installed", shell.name);
+                continue;
+            }
+            let rig = Rig::new(Inner::open(shell, "C:\\Windows", None, SIZE, "").unwrap());
+            rig.wait("prompt", |rig| rig.report.lock().unwrap().prompted);
+            rig.run(&format!("{show} \"{}\"", text.display()));
+            assert!(rig.text().contains("shown "));
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(rig.term.lock().mode().contains(TermMode::BRACKETED_PASTE), knows, "{}", shell.name);
+        }
+        std::fs::remove_file(text).unwrap();
+    }
+
     #[test]
     fn cmd_tells_its_folder_and_when_a_program_runs() {
-        let rig = Rig::new(Inner::open(CMD, "C:\\Windows", None, SIZE).unwrap());
+        let rig = Rig::new(Inner::open(CMD, "C:\\Windows", None, SIZE, "").unwrap());
         rig.report.lock().unwrap().titles = true;
         rig.wait_for("C:\\Windows", false);
         rig.line("cd /d C:\\Users");
@@ -354,7 +449,7 @@ mod tests {
     #[test]
     fn a_pane_without_its_program_has_one_that_did_not_work() {
         let away = Shell::chosen("away", r"C:\no such folder\away.exe");
-        assert!(Inner::open(away, "", None, SIZE).is_err());
+        assert!(Inner::open(away, "", None, SIZE, "").is_err());
         let rig = Rig::new(Inner::stand_in(SIZE).unwrap());
         rig.wait("end", |rig| rig.thread.is_finished());
         assert_eq!((*rig.code.lock().unwrap(), rig.report.lock().unwrap().prompted), (Some(1), false));
@@ -365,7 +460,7 @@ mod tests {
         use super::*;
 
         fn direct(folder: &str) -> Rig {
-            Rig::new(Inner::open(SHELLS[0], folder, None, SIZE).unwrap())
+            Rig::new(Inner::open(SHELLS[0], folder, None, SIZE, "").unwrap())
         }
 
         /// What a script prints in WSL, outside of the terminal.
@@ -464,7 +559,7 @@ mod tests {
                 fn NtSuspendProcess(process: std::os::windows::io::RawHandle) -> i32;
                 fn NtResumeProcess(process: std::os::windows::io::RawHandle) -> i32;
             }
-            let Inner::Direct(pty) = Inner::open(SHELLS[0], "/tmp", None, SIZE).unwrap() else { unreachable!() };
+            let Inner::Direct(pty) = Inner::open(SHELLS[0], "/tmp", None, SIZE, "").unwrap() else { unreachable!() };
             let wsl = pty.handle();
             let rig = Rig::new(Inner::Direct(pty));
             rig.wait_for("/tmp", false);

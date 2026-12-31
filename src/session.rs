@@ -22,7 +22,7 @@ use crate::pty::{Inner, Pty};
 use crate::screen::View;
 use crate::selection::{Kind, Selection};
 use crate::settings::Settings;
-use crate::shell::{Report, Shell, State};
+use crate::shell::{Report, Shell, State, new_mark};
 use crate::update;
 use crate::vms::{self, Notice, Task};
 
@@ -120,13 +120,15 @@ impl Session {
     ) -> io::Result<Self> {
         let mut report = Report::new(folder);
         report.titles = shell.is_cmd();
+        report.mark = new_mark();
+        let mark = report.mark.clone();
         let report = Arc::new(Mutex::new(report));
         let said = Arc::new(Mutex::new(Vec::new()));
         let proxy = || Proxy { id, app: app.clone(), said: said.clone() };
         let term = Arc::new(FairMutex::new(Term::new(config(settings), &grid(size), proxy())));
         let history = Arc::new(Mutex::new(History::new(size.num_cols as usize, settings.scrollback)));
         // The pane stays, or the window would not open while the program is away.
-        let (mut pty, problem) = match Inner::open(shell, folder, task, size) {
+        let (mut pty, problem) = match Inner::open(shell, folder, task, size, &mark) {
             Ok(pty) => (pty, None),
             Err(e) => (Inner::stand_in(size)?, Some(format!("無法啟動 {}：{e}，可以從「∨」開別的 shell", shell.name))),
         };

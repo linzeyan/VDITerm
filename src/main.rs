@@ -835,6 +835,7 @@ impl App {
     }
 
     fn paste_text(&mut self, text: String) {
+        let text = keys::clean(&text);
         let line = text.lines().next().unwrap_or_default();
         if let Some(field) = self.field() {
             field.push_str(line);
@@ -842,10 +843,9 @@ impl App {
         } else if self.search.is_some() {
             return self.search(|find| find.push_str(line), Step::Stay);
         }
-        let lines: Vec<_> = text.trim_end().lines().collect();
-        let asks = |s: &mut Session| {
-            !s.mode().contains(TermMode::BRACKETED_PASTE) && paths::pasted(&text, s.shell, &s.drive).is_none()
-        };
+        let lines: Vec<_> = keys::to_run(&text).lines().collect();
+        let asks =
+            |s: &mut Session| keys::runs_lines(s.shell, s.mode()) && paths::pasted(&text, s.shell, &s.drive).is_none();
         if lines.len() < 2 || !self.receivers().any(asks) {
             return self.paste_now(&text);
         }
@@ -862,14 +862,17 @@ impl App {
     }
 
     fn paste_now(&mut self, text: &str) {
-        self.send(|s| keys::paste(&paths::pasted(text, s.shell, &s.drive).unwrap_or(text.into()), s.mode()));
+        self.send(|s| {
+            let text = paths::pasted(text, s.shell, &s.drive).unwrap_or(text.into());
+            keys::paste(&text, s.shell, s.mode())
+        });
     }
 
     /// Type the paths of files that Windows gave to the window.
     fn type_files(&mut self, files: &[PathBuf]) {
         self.send(|s| {
             let paths = files.iter().map(|path| paths::typed(&path.to_string_lossy(), s.shell, &s.drive) + " ");
-            keys::paste(&paths.collect::<String>(), s.mode())
+            keys::paste(&paths.collect::<String>(), s.shell, s.mode())
         });
     }
 

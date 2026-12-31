@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
@@ -120,10 +121,30 @@ fn list(folder: &str) -> Option<(String, Vec<Entry>)> {
     };
     let entries = path.read_dir().ok()?.flatten();
     let entry = |entry: std::fs::DirEntry| Entry {
-        folder: entry.file_type().is_ok_and(|kind| kind.is_dir() || kind.is_symlink() && entry.path().is_dir()),
+        folder: entry.file_type().is_ok_and(|kind| kind.is_dir() || links_to_folder(kind, &entry.path())),
         name: entry.file_name().to_string_lossy().into_owned(),
     };
     Some((path.to_string_lossy().into_owned(), entries.map(entry).collect()))
+}
+
+/// Does not follow the link, because Windows signs in to the computer that it leads to. A link to another computer is
+/// not a folder here.
+#[cfg(windows)]
+fn links_to_folder(kind: std::fs::FileType, link: &Path) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+    use std::path::{Component, Prefix::*};
+    let away = |to: std::path::PathBuf| match to.components().next() {
+        Some(Component::Prefix(start)) => {
+            matches!(start.kind(), UNC(server, _) | VerbatimUNC(server, _) if !shell::is_wsl(&server.to_string_lossy()))
+        }
+        _ => false,
+    };
+    kind.is_symlink_dir() && link.read_link().is_ok_and(|to| !away(to))
+}
+
+#[cfg(not(windows))]
+fn links_to_folder(kind: std::fs::FileType, link: &Path) -> bool {
+    kind.is_symlink() && link.is_dir()
 }
 
 /// Answers until it is dropped.
@@ -305,14 +326,20 @@ fn reveal(path: String, shell: Shell) {
         } else {
             path
         };
+        let show = show(&path);
         #[cfg(windows)]
-        if !path.is_empty() {
+        if let Some(show) = show {
             use std::os::windows::process::CommandExt;
-            let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{path}\"")).spawn();
+            let _ = std::process::Command::new("explorer.exe").raw_arg(show).spawn();
         }
         #[cfg(not(windows))]
-        drop(path);
+        drop(show);
     });
+}
+
+/// What explorer.exe is started with. Nothing if the path could be more than one argument.
+fn show(path: &str) -> Option<String> {
+    (!path.is_empty() && !path.contains('"')).then(|| format!("/select,\"{path}\""))
 }
 
 impl App {
@@ -359,7 +386,9 @@ impl App {
             Do::Follow => files.rejoin(),
             Do::Edit => files.typing = Some(files.root.clone()),
             Do::Copy(path) => set_clipboard(path),
-            Do::Insert(path) => self.send(|s| keys::paste(&(paths::typed(&path, s.shell, &s.drive) + " "), s.mode())),
+            Do::Insert(path) => {
+                self.send(|s| keys::paste(&(paths::typed(&path, s.shell, &s.drive) + " "), s.shell, s.mode()))
+            }
             Do::Enter(path) => {
                 if let Some(session) = self.focused_mut().filter(|s| !s.busy()) {
                     session.follow();
@@ -485,6 +514,37 @@ chmod +x {folder}/vm {folder}/b/find"#
         rig.answer();
         assert!(!rig.files.missing && rig.names().len() == 6);
         shell::in_wsl(&format!("rm -r {folder}")).status().unwrap();
+    }
+
+    #[test]
+    fn explorer_gets_one_path_or_none() {
+        assert_eq!(show(r"C:\a b,c").as_deref(), Some(r#"/select,"C:\a b,c""#));
+        assert_eq!([show(""), show(r#"C:\a" /root,"\\host\s"#)], [None, None]);
+    }
+
+    /// Windows signs in to the computer that a link leads to, for each link in a folder that is only looked at.
+    #[cfg(windows)]
+    #[test]
+    fn regression_fb20261231a_no_link_is_followed_to_list_a_folder() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let folder = std::env::temp_dir().join(format!("vditerm-links-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        let share = |of: &str| symlink_dir(r"\\127.0.0.1\c$\Windows", folder.join(of));
+        if share("share").is_err() {
+            std::fs::remove_dir_all(folder).unwrap();
+            return eprintln!("NOT TESTED: no right to make links");
+        }
+        symlink_dir(folder.join("sub"), folder.join("near")).unwrap();
+        symlink_dir("sub", folder.join("beside")).unwrap();
+        symlink_dir(r"C:\no such folder", folder.join("away")).unwrap();
+        symlink_file(folder.join("sub"), folder.join("file")).unwrap();
+        let mut entries = list(&folder.to_string_lossy()).unwrap().1;
+        entries.sort_by_key(|entry| entry.name.clone());
+        let entries: Vec<_> = entries.iter().map(|entry| (entry.name.as_str(), entry.folder)).collect();
+        std::fs::remove_dir_all(&folder).unwrap();
+        let expected =
+            [("away", true), ("beside", true), ("file", false), ("near", true), ("share", false), ("sub", true)];
+        assert_eq!(entries, expected);
     }
 
     #[test]

@@ -14,7 +14,8 @@ pub struct Link {
 }
 
 fn is_web(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
+    let ends = |c: char| c == '"' || c.is_whitespace() || c.is_control();
+    (url.starts_with("http://") || url.starts_with("https://")) && !url.contains(ends)
 }
 
 fn is_part(c: char) -> bool {
@@ -124,5 +125,9 @@ mod tests {
         let marked = |url: &str| link(&format!("\x1b]8;;{url}\x1b\\here\x1b]8;;\x1b\\ x"), 0, 2);
         assert_eq!(marked("https://a.b/c").as_deref(), Some("https://a.b/c"));
         assert_eq!(marked("file:///c:/windows/system32/calc.exe"), None);
+        assert_eq!(marked("https://a.b/it's?q=中文").as_deref(), Some("https://a.b/it's?q=中文"));
+        for bad in ["https://a.b/\" --flag \"x", "https://a.b/ --flag", "https://a.b/\u{a0}x", "https://a.b/\u{85}x"] {
+            assert_eq!(marked(bad), None, "{bad:?} would be more than one argument of the browser");
+        }
     }
 }

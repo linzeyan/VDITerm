@@ -20,7 +20,7 @@ else
     unset ZDOTDIR
 fi
 unset PROMPT_COMMAND PS0
-_vditerm_prompt() { printf '\e]133;D;%s\a\e]9;9;%s\a' $? "$PWD" >$TTY }
+_vditerm_prompt() { printf '\e]133;D;%s\a\e]9;9;%s\a\e[?2004l' $? "$PWD" >$TTY }
 _vditerm_start() { printf '\e]133;C\a' >$TTY }
 precmd_functions+=(_vditerm_prompt)
 preexec_functions+=(_vditerm_start)

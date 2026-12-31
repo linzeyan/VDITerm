@@ -1,6 +1,7 @@
 //! The shells, and what they and the programs in them say about themselves.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::path::PathBuf;
 use std::process::Command;
@@ -36,14 +37,14 @@ const MARK: &str = "VM ";
 const IN_FOLDER: &str = r#"cd -- "$0" 2>/dev/null; exec "$@""#;
 
 /// These make a shell send how the last command ended and its folder with every prompt, and a mark when it starts a
-/// command.
-const PROMPT_COMMAND: &str = r#"printf '\e]133;D;%s\a\e]9;9;%s\a' "$?" "$PWD"; export -n PROMPT_COMMAND PS0"#;
+/// command. What a program said about pasted text ends with the prompt.
+const PROMPT_COMMAND: &str = r#"printf '\e]133;D;%s\a\e]9;9;%s\a\e[?2004l' "$?" "$PWD"; export -n PROMPT_COMMAND PS0"#;
 const PS0: &str = r"\e]133;C\a";
 const PROFILE: &str = r#"
 $global:VDITermPrompt = $function:prompt
 function prompt {
     $failed = [int]!$?
-    "$([char]27)]133;D;$failed$([char]7)$([char]27)]9;9;$($executionContext.SessionState.Path.CurrentLocation.ProviderPath)$([char]7)$(& $VDITermPrompt)"
+    "$([char]27)]133;D;$failed$([char]7)$([char]27)]9;9;$($executionContext.SessionState.Path.CurrentLocation.ProviderPath)$([char]7)$([char]27)[?2004l$(& $VDITermPrompt)"
 }
 $global:VDITermReadLine = $function:PSConsoleHostReadLine
 if ($VDITermReadLine) {
@@ -99,6 +100,16 @@ impl Shell {
         self.runs(CMD.program)
     }
 
+    /// Whether it may be fish. Of the shell in Linux nothing is known.
+    pub fn may_be_fish(&self) -> bool {
+        self.is_linux() || self.runs("fish.exe")
+    }
+
+    /// Whether it quotes text as Linux does, even if its paths are those of Windows.
+    pub fn quotes_as_unix(&self) -> bool {
+        self.is_unix() || self.may_be_fish() || ["bash.exe", "zsh.exe", "sh.exe"].iter().any(|own| self.runs(own))
+    }
+
     fn runs(&self, program: &str) -> bool {
         self.program.rsplit(['\\', '/']).next().is_some_and(|own| own.eq_ignore_ascii_case(program))
     }
@@ -134,9 +145,12 @@ impl Shell {
         machine.or(chosen).or_else(|| SHELLS.into_iter().chain(OTHERS).find(|shell| shell.name == text))
     }
 
-    /// How to start it in `folder`, or in the home folder if that is empty.
-    pub fn start(&self, folder: &str) -> Start {
+    /// How to start it in `folder`, or in the home folder if that is empty. The prompts of Windows that can be in a
+    /// folder of another computer put `mark` before it.
+    pub fn start(&self, folder: &str, mark: &str) -> Start {
         let home = std::env::home_dir();
+        let marked = |prompt: &str| prompt.replace("]9;9;", &format!("]9;9;{mark}"));
+        let profile = marked(PROFILE);
         let mut env = HashMap::from([("COLORTERM".into(), "truecolor".into())]);
         let (args, folder) = if *self == WSL {
             // WSLENV names the variables Windows hands over to Linux programs.
@@ -144,19 +158,19 @@ impl Shell {
             env.insert("WSLENV".into(), shared + "COLORTERM:PROMPT_COMMAND:PS0");
             env.insert("PROMPT_COMMAND".into(), PROMPT_COMMAND.into());
             env.insert("PS0".into(), PS0.into());
-            (vec!["--cd", if folder.is_empty() { "~" } else { folder }], home)
+            (vec!["--cd", if folder.is_empty() || folder.contains('"') { "~" } else { folder }], home)
         } else {
             let args = if self.is_powershell() {
-                vec!["-NoLogo", "-NoExit", "-Command", PROFILE]
+                vec!["-NoLogo", "-NoExit", "-Command", &profile]
             } else if self.is_git_bash() {
-                env.insert("PROMPT_COMMAND".into(), PROMPT_COMMAND.replace("$PWD", "$(pwd -W)"));
+                env.insert("PROMPT_COMMAND".into(), marked(PROMPT_COMMAND).replace("$PWD", "$(pwd -W)"));
                 env.insert("PS0".into(), PS0.to_owned() + r" \010");
                 env.insert("CHERE_INVOKING".into(), "1".into());
                 vec!["--login", "-i"]
             } else {
                 if self.is_cmd() {
                     let prompt = std::env::var("PROMPT").unwrap_or("$P$G".into());
-                    env.insert("PROMPT".into(), format!(r"$e]9;9;$P$e\{prompt}"));
+                    env.insert("PROMPT".into(), format!(r"$e]9;9;$P$e\$e[?2004l{prompt}"));
                 }
                 Vec::new()
             };
@@ -167,13 +181,13 @@ impl Shell {
     }
 
     /// How to start it in a Windows console. Fails if its program is not there.
-    pub fn options(&self, folder: &str) -> io::Result<Options> {
+    pub fn options(&self, folder: &str, mark: &str) -> io::Result<Options> {
         let missing = || io::Error::other(format!("找不到 {}", self.program));
         let mut program = programs::find(*self).ok_or_else(missing)?;
         if self.is_git_bash() {
             program = program.with_file_name(r"bin\bash.exe");
         }
-        let Start { args, folder, env } = self.start(folder);
+        let Start { args, folder, env } = self.start(folder, mark);
         Ok(Options {
             shell: Some(tty::Shell::new(format!("\"{}\"", program.display()), args)),
             working_directory: folder,
@@ -202,6 +216,28 @@ pub fn in_machine(folder: &str) -> Vec<String> {
     let folder = if folder.is_empty() { "." } else { folder };
     let env = [format!("PROMPT_COMMAND={PROMPT_COMMAND}"), format!("PS0={PS0}"), "COLORTERM=truecolor".into()];
     ["sh", "-c", IN_FOLDER, folder, "env"].map(String::from).into_iter().chain(env).collect()
+}
+
+/// What only the prompt of one pane says before its folder.
+pub fn new_mark() -> String {
+    format!("{:016x};", RandomState::new().hash_one(0))
+}
+
+/// Whether the files of WSL are on this server.
+pub fn is_wsl(server: &str) -> bool {
+    ["wsl.localhost", "wsl$"].iter().any(|name| server.eq_ignore_ascii_case(name))
+}
+
+/// Whether Windows can look at a folder without asking another computer, or if it may do that for `shares`. An empty
+/// one is the home folder.
+pub fn is_near(folder: &str, shares: bool) -> bool {
+    let path = folder.replace('\\', "/");
+    let near = match path.strip_prefix("//") {
+        Some(share) => shares || share.split_once('/').is_some_and(|(server, _)| is_wsl(server)),
+        None if folder.starts_with('/') => !path.starts_with("/??/"),
+        None => folder.is_empty() || matches!(path.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', b'/', ..]),
+    };
+    near && !folder.contains(char::is_control)
 }
 
 /// Whether a virtual machine can have this name.
@@ -258,6 +294,8 @@ pub struct Report {
     pub keys: bool,
     /// Whether its title shows that it runs a program, as that of cmd does.
     pub titles: bool,
+    /// What its own prompt says before the folder. Empty if it does not.
+    pub mark: String,
     /// A command that has ended, and whether it did what it should. For the window to take.
     pub ended: Option<bool>,
     /// What programs say they are doing (OSC 7501), by the names they give to their parts.
@@ -332,7 +370,11 @@ impl Report {
     fn report(&mut self, text: &[u8], end: &str) -> String {
         let Ok(text) = str::from_utf8(text) else { return String::new() };
         if let Some(folder) = text.strip_prefix("9;9;") {
-            self.folder = folder.trim_matches('"').into();
+            let own = folder.strip_prefix(&self.mark).filter(|_| !self.mark.is_empty());
+            let named = own.unwrap_or(folder).trim_matches('"');
+            if is_near(named, own.is_some()) {
+                self.folder = named.into();
+            }
             (self.prompt, self.prompted, self.busy, self.keys) = (true, true, false, false);
             self.states.retain(|(_, state)| matches!(state, State::Done | State::Failed));
         } else if let Some(code) = text.strip_prefix("133;D").filter(|_| self.busy) {
@@ -415,7 +457,7 @@ mod tests {
     #[test]
     fn each_shell_is_started_in_a_way_that_it_tells_its_folder() {
         let folder = std::env::temp_dir();
-        let start = |shell: Shell| shell.start(&folder.to_string_lossy());
+        let start = |shell: Shell| shell.start(&folder.to_string_lossy(), "");
         for shell in [POWERSHELL_7, Shell::chosen("pwsh", r"D:\7 preview\PWSH.EXE")] {
             assert_eq!(start(shell).args, start(POWERSHELL).args, "{}", shell.name);
         }
@@ -427,6 +469,14 @@ mod tests {
         assert_eq!((other.args.len(), other.env.len(), other.folder), (0, 1, Some(folder)), "nothing it does not know");
     }
 
+    /// How `wsl.exe` reads a quote inside of an argument is not known, and Linux allows one in names.
+    #[test]
+    fn wsl_gets_no_folder_with_a_quote() {
+        let args = |folder: &str| WSL.start(folder, "").args;
+        assert_eq!(args("/a b'c"), ["--cd", "/a b'c"]);
+        assert_eq!([args(""), args("/x\" -e touch y \"")], [["--cd", "~"]; 2]);
+    }
+
     #[test]
     fn a_program_is_started_where_it_is_or_not_at_all() {
         let file = std::env::temp_dir().join(format!("vditerm {}", std::process::id())).join("git-bash.exe");
@@ -435,23 +485,25 @@ mod tests {
         let git = Shell::chosen("git-bash", &file.to_string_lossy());
         let args = ["--login", "-i"].map(String::from).into();
         let bash = format!("\"{}\"", file.with_file_name(r"bin\bash.exe").display());
-        assert_eq!(git.options("").unwrap().shell, Some(tty::Shell::new(bash, args)), "its name has a space");
+        assert_eq!(git.options("", "").unwrap().shell, Some(tty::Shell::new(bash, args)), "its name has a space");
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
-        assert_eq!(git.options("").unwrap_err().to_string(), format!("找不到 {}", file.display()));
+        assert_eq!(git.options("", "").unwrap_err().to_string(), format!("找不到 {}", file.display()));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn git_bash_tells_its_folder_as_windows_knows_it() {
         for shell in [GIT_BASH, Shell::chosen("git-bash", r"D:\Git\git-bash.exe")] {
-            let Start { args, env, .. } = shell.start("/tmp");
+            let mark = new_mark();
+            let Start { args, env, .. } = shell.start("/tmp", &mark);
             assert_eq!((args.join(" ").as_str(), env["CHERE_INVOKING"].as_str()), ("--login -i", "1"));
             // Only the bash of Git has this option.
-            let script = r#"pwd() { [ "$*" = -W ] && echo "C:/Users/me/中文 x"; }
+            let script = r#"pwd() { [ "$*" = -W ] && echo "//nas/work/中文 x"; }
                 printf %s "${PS0@P}"; (exit 3); eval "$PROMPT_COMMAND""#;
             let out = Command::new("bash").args(["-c", script]).envs(env).output().unwrap();
-            let (report, _) = read(&String::from_utf8(out.stdout).unwrap());
-            assert_eq!((report.folder.as_str(), report.ended), ("C:/Users/me/中文 x", Some(false)));
+            let mut report = Report { mark, ..Report::default() };
+            report.read(&out.stdout);
+            assert_eq!((report.folder.as_str(), report.ended), ("//nas/work/中文 x", Some(false)));
         }
     }
 
@@ -477,6 +529,94 @@ mod tests {
         assert_eq!((report.folder.as_str(), report.busy), ("C:\\tmp", false));
         let report = after(&format!("{started}ok\x1b]133;D;0\x07\x1b]133;A\x07> "));
         assert!(!report.busy, "not every program says where it is");
+    }
+
+    /// Windows signs in to the computer that a path names. The one who writes the output of an ssh session, or a file
+    /// that is shown, must not choose that computer.
+    #[test]
+    fn regression_fb20261231a_shown_text_names_no_other_computer() {
+        let after = |folder: &str| {
+            let mut report = Report::new(r"C:\Users\me");
+            report.busy = true;
+            report.read(format!("\x1b]9;9;{folder}\x07").as_bytes());
+            assert_eq!((report.prompt, report.prompted, report.busy), (true, true, false), "a prompt all the same");
+            report.folder
+        };
+        for bad in [
+            r"\\h.example\s",
+            "//h.example/s",
+            r"/\h.example\s",
+            r"\/h.example/s",
+            r"\\?\UNC\h.example\s",
+            r"\\.\UNC\h.example\s",
+            r"\??\UNC\h.example\s",
+            "/??/UNC/h.example/s",
+            r"/??\UNC\h.example\s",
+            "\"\\\\h.example\\s\"",
+            r"\\wsl.localhost.h.example\s",
+            r"\\wsl$@h.example\s",
+            r"\\wsl.localhost",
+            "\u{1}\\\\h.example\\s",
+            "\\\u{7f}\\h.example\\s",
+            "\u{85}//h.example/s",
+            r"~\\h.example\s",
+            "/home/me\n/etc",
+            "C:relative",
+            "C:",
+            "relative",
+        ] {
+            assert_eq!(after(bad), r"C:\Users\me", "{bad:?}");
+        }
+        for good in [
+            r"D:\",
+            "c:/src/中文 x",
+            "/",
+            "/home/me/中文 x",
+            r"\\wsl.localhost\Ubuntu\home",
+            r"\\WSL$\Ubuntu",
+            "//wsl.localhost/a",
+        ] {
+            assert_eq!(after(good), good);
+        }
+    }
+
+    /// Somebody who works on a network share is there already, so the list of files can follow.
+    #[test]
+    fn only_the_own_prompt_can_name_a_network_share() {
+        let mark = new_mark();
+        let after = |mark: &str, report: &str| {
+            let mut own = Report { mark: mark.into(), ..Report::new("/") };
+            own.read(format!("\x1b]9;9;{report}\x07").as_bytes());
+            own.folder
+        };
+        for share in [r"\\nas\work 中文", "//nas/work"] {
+            assert_eq!(after(&mark, &format!("{mark}{share}")), share);
+            assert_eq!(after(&mark, &format!("{}{share}", new_mark())), "/", "the mark of another pane");
+            assert_eq!(after(&mark, share), "/");
+            assert_eq!(after("", share), "/", "a pane without a mark");
+        }
+        assert_eq!(after(&mark, &format!("{mark}//nas/a\nb")), "/");
+        assert_eq!(after(&mark, "C:/src"), "C:/src", "other programs can tell a folder too");
+        let powershell = POWERSHELL.start("", &mark).args.pop().unwrap();
+        assert!(powershell.contains(&format!("]9;9;{mark}$(")), "{powershell}");
+    }
+
+    /// A shell that knows pasted text says so after this, with each prompt. For one that does not, what a program left
+    /// on would run each pasted line without a question.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn regression_fb20261231d_a_prompt_ends_what_output_said_about_pasted_text() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::{Config, Term, TermMode, test::TermSize};
+        use alacritty_terminal::vte::ansi::Processor;
+        for shell in [WSL, GIT_BASH] {
+            let script = r#"pwd() { echo /; }; printf '\e[?2004h'; eval "$PROMPT_COMMAND""#;
+            let env = shell.start("", "").env;
+            let out = Command::new("bash").args(["-c", script]).envs(env).output().unwrap().stdout;
+            let mut term = Term::new(Config::default(), &TermSize::new(80, 24), VoidListener);
+            <Processor>::new().advance(&mut term, &out);
+            assert!(!term.mode().contains(TermMode::BRACKETED_PASTE), "{}", shell.name);
+        }
     }
 
     #[test]

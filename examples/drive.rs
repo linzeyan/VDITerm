@@ -221,7 +221,8 @@ mod windows {
 
     /// Wait until this many panes have shown a prompt, which is when their folders are saved.
     fn prompts(program: &str, panes: usize) {
-        let folder = |line: &str| line.starts_with("pane\t") && !line.ends_with('\t');
+        let folder =
+            |line: &str| line.starts_with("pane\t") && line.split('\t').nth(3).is_some_and(|it| !it.is_empty());
         if !until(|| saved_tabs(program).lines().filter(|line| folder(line)).count() == panes) {
             println!("no {panes} prompts:\n{}", saved_tabs(program));
         }
@@ -1068,7 +1069,9 @@ mod windows {
         };
         let read =
             |name: &str| std::fs::read_to_string(format!("{shots}/{name}")).unwrap_or_default().trim().to_string();
-        let folder = || saved_tabs(program).lines().last().unwrap_or_default().rsplit('\t').next().unwrap().to_string();
+        let folder = || {
+            saved_tabs(program).lines().last().and_then(|line| line.split('\t').nth(3)).unwrap_or_default().to_string()
+        };
         let ctrl_shift = [VK_CONTROL, VK_SHIFT];
         let row = |row: isize| 72 + 24 * row + 12;
         let right_click = |x, y| {
@@ -1260,7 +1263,7 @@ mod windows {
         let folders = |shell: &str| {
             let (tabs, start) = (saved_tabs(program), format!("pane\t{shell}\t"));
             let panes = tabs.lines().filter(|line| line.starts_with(&start));
-            panes.map(|line| line.rsplit('\t').next().unwrap().to_string()).collect::<Vec<_>>()
+            panes.map(|line| line.split('\t').nth(3).unwrap().to_string()).collect::<Vec<_>>()
         };
         let (ctrl_shift, windows, system) = ([VK_CONTROL, VK_SHIFT], r"C:\Windows", r"C:\Windows\System32");
         let menu = |hwnd, tabs: isize| click(hwnd, tabs * 220 + 55, 16);

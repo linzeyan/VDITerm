@@ -1,6 +1,8 @@
 use alacritty_terminal::term::TermMode;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
+use crate::shell::Shell;
+
 pub fn encode(key: &Key, mods: ModifiersState, mode: TermMode) -> Option<Vec<u8>> {
     let (shift, alt, ctrl) = (mods.shift_key(), mods.alt_key(), mods.control_key());
     let modifier = 1 + shift as u8 + 2 * alt as u8 + 4 * ctrl as u8;
@@ -71,20 +73,34 @@ pub fn encode(key: &Key, mods: ModifiersState, mode: TermMode) -> Option<Vec<u8>
     Some(out.into_bytes())
 }
 
-/// Escape characters are dropped so pasted text cannot end the bracketed paste early and run as input.
-/// Without the last line break if the program cannot tell pasted text from typed text: it would run a command at once.
-pub fn paste(text: &str, mode: TermMode) -> Vec<u8> {
-    let text = text.replace("\r\n", "\r").replace('\n', "\r").replace('\x1b', "");
-    if mode.contains(TermMode::BRACKETED_PASTE) {
-        format!("\x1b[200~{text}\x1b[201~").into_bytes()
-    } else {
-        text.trim_end_matches('\r').as_bytes().to_vec()
-    }
+/// Text to paste without what a terminal takes for keys, and with one kind of line break. An escape character could end
+/// the bracketed paste early, and Ctrl+C or Ctrl+O run what comes after or before them.
+pub fn clean(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    text.replace(|c: char| c.is_control() && !"\t\n".contains(c), "")
+}
+
+/// What is sent where a line break runs the line: nothing after the last line with text, or that would run too.
+pub fn to_run(text: &str) -> &str {
+    let end = text.trim_end().len();
+    &text[..text[end..].find('\n').map_or(text.len(), |at| end + at)]
+}
+
+/// Whether each pasted line runs at once. Any output can say that it does not, but cmd and PowerShell never know.
+pub fn runs_lines(shell: Shell, mode: TermMode) -> bool {
+    !mode.contains(TermMode::BRACKETED_PASTE) || shell.is_cmd() || shell.is_powershell()
+}
+
+pub fn paste(text: &str, shell: Shell, mode: TermMode) -> Vec<u8> {
+    let text = clean(text);
+    let text = if runs_lines(shell, mode) { to_run(&text) } else { &text }.replace('\n', "\r");
+    if mode.contains(TermMode::BRACKETED_PASTE) { format!("\x1b[200~{text}\x1b[201~") } else { text }.into_bytes()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::{CMD, GIT_BASH, POWERSHELL, POWERSHELL_7, WSL};
 
     fn named(key: NamedKey, mods: ModifiersState, mode: TermMode) -> Vec<u8> {
         encode(&Key::Named(key), mods, mode).unwrap()
@@ -136,8 +152,56 @@ mod tests {
 
     #[test]
     fn paste_cannot_escape_its_brackets() {
-        let pasted = paste("a\r\nb\x1b[201~rm", TermMode::BRACKETED_PASTE);
-        assert_eq!(pasted, b"\x1b[200~a\rb[201~rm\x1b[201~");
-        assert_eq!(paste("a\nb\r\n", TermMode::empty()), b"a\rb");
+        let pasted = paste("a\r\nb\x1b[201~rm\r\n", WSL, TermMode::BRACKETED_PASTE);
+        assert_eq!(pasted, b"\x1b[200~a\rb[201~rm\r\x1b[201~");
+        assert_eq!(paste("a\nb\r\n", WSL, TermMode::empty()), b"a\rb");
+    }
+
+    /// The output of a program can fill the clipboard. Ctrl+C ends the paste, and the rest runs without Enter.
+    #[test]
+    fn regression_fb20261231d_a_paste_presses_no_keys() {
+        for key in ('\0'..' ').chain('\x7f'..'\u{a0}').filter(|key| !"\t\r\n".contains(*key)) {
+            for mode in [TermMode::empty(), TermMode::BRACKETED_PASTE] {
+                let text = |key: &str| paste(&format!("ls{key}\ttouch 中\u{a0}x"), WSL, mode);
+                assert_eq!(text(&key.to_string()), text(""), "{key:?}");
+            }
+        }
+    }
+
+    /// What the question counts is what is sent: a line break that it does not see runs a command.
+    #[test]
+    fn regression_fb20261231d_every_line_break_that_is_sent_is_counted() {
+        for (text, sent) in [
+            ("touch x\rls", "touch x\rls"),
+            ("touch x\r\nls\nls", "touch x\rls\rls"),
+            ("touch x\n ", "touch x"),
+            ("touch x\r\n\t", "touch x"),
+            ("touch x\n \n\r\t \n", "touch x"),
+            ("touch x\x01\r\x01\n", "touch x"),
+            ("\ntouch x\n", "\rtouch x"),
+            ("a \nb \n", "a \rb "),
+            ("cd ", "cd "),
+            ("\n", ""),
+        ] {
+            let lines = to_run(&clean(text)).lines().count();
+            let now = String::from_utf8(paste(text, WSL, TermMode::empty())).unwrap();
+            assert_eq!(
+                (now.as_str(), lines),
+                (sent, sent.split('\r').filter(|_| !sent.is_empty()).count()),
+                "{text:?}"
+            );
+        }
+    }
+
+    /// Any output can say that pasted text is known as such, but cmd and PowerShell run each line all the same.
+    #[test]
+    fn regression_fb20261231d_output_does_not_turn_the_question_off() {
+        let on = TermMode::BRACKETED_PASTE;
+        for shell in [CMD, POWERSHELL, POWERSHELL_7, Shell::chosen("cmd", r"D:\cmd.exe")] {
+            assert!(runs_lines(shell, on) && runs_lines(shell, TermMode::empty()), "{}", shell.name);
+            assert_eq!(paste("touch x\n", shell, on), b"\x1b[200~touch x\x1b[201~", "{}", shell.name);
+        }
+        assert!(![WSL, GIT_BASH, Shell::machine("dev")].iter().any(|shell| runs_lines(*shell, on)));
+        assert!([WSL, GIT_BASH, Shell::machine("dev")].iter().all(|shell| runs_lines(*shell, TermMode::empty())));
     }
 }

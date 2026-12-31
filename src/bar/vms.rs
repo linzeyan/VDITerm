@@ -104,6 +104,7 @@ pub fn programs(ui: &mut Ui, shown: &Shown) -> Option<Order> {
             note(ui, 0.0, &format!("vm.exe 版本 {version}{newest}"), MUTED);
         }
         note(ui, 0.0, "自動更新只在有虛擬機開著時檢查，每天一次。", MUTED);
+        note(ui, 0.0, "更新後，開著的虛擬機要關機再開才會用新版。", MUTED);
     }
     news(ui, vms);
     order

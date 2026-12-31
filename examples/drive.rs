@@ -1896,7 +1896,7 @@ mod windows {
         shot(hwnd, "vm-is-the-newest");
         let place = || color(hwnd, right - 330, 366);
         let settings_place = place();
-        click(hwnd, right - 180, 532);
+        click(hwnd, right - 180, 558);
         checks.check("the settings lead to the machines", until(|| place() != settings_place));
         shot(hwnd, "machines-from-the-settings");
         click(hwnd, right - 328, 60);

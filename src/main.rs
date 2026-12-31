@@ -58,7 +58,7 @@ use session::{Message, Session};
 use settings::{CELL, FILES, Settings};
 use shell::{SHELLS, Shell, State, WSL};
 use shortcuts::{Chord, Command};
-use vms::{New, Vms};
+use vms::{Task, Vms};
 
 const FRAME: Duration = Duration::from_millis(16);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -284,9 +284,9 @@ impl App {
         self.sessions.iter_mut().find(|s| s.id == id)
     }
 
-    fn spawn(&mut self, shell: Shell, folder: &str, new: Option<&New>, size: WindowSize) -> Option<usize> {
+    fn spawn(&mut self, shell: Shell, folder: &str, task: Option<&Task>, size: WindowSize) -> Option<usize> {
         let (shell, folder) = if self.usable(shell) { (shell, folder) } else { (WSL, "") };
-        match Session::spawn(self.next_id, shell, folder, new, size, &self.settings, self.proxy.clone()) {
+        match Session::spawn(self.next_id, shell, folder, task, size, &self.settings, self.proxy.clone()) {
             Ok(mut session) => {
                 let machine = self.vms.find(shell.name).filter(|_| shell.is_machine());
                 session.drive = machine.map_or(String::new(), |machine| machine.drive.clone());
@@ -305,10 +305,10 @@ impl App {
         self.open_new(shell, folder, None)
     }
 
-    /// `new` is for a virtual machine that has to be made first.
-    fn open_new(&mut self, shell: Shell, folder: &str, new: Option<&New>) -> Option<&mut Session> {
+    /// `task` is for a virtual machine that is not ready for a shell yet.
+    fn open_new(&mut self, shell: Shell, folder: &str, task: Option<&Task>) -> Option<&mut Session> {
         let size = self.grid(self.parts(self.content(), true)[1]);
-        let id = self.spawn(shell, folder, new, size)?;
+        let id = self.spawn(shell, folder, task, size)?;
         self.tabs.push(Tab { tree: Tree::Pane(id), focus: id, name: String::new() });
         self.select(self.tabs.len() - 1);
         self.focused_mut()
@@ -318,7 +318,7 @@ impl App {
     fn start_over(&mut self, id: usize) {
         let Some(old) = self.sessions.iter_mut().find(|s| s.id == id) else { return };
         let (folder, app) = (old.folder(), self.proxy.clone());
-        match Session::spawn(id, old.shell, &folder, old.new.as_ref(), old.size, &self.settings, app) {
+        match Session::spawn(id, old.shell, &folder, old.task.as_ref(), old.size, &self.settings, app) {
             Ok(new) => *old = new,
             Err(e) => alert(&format!("無法啟動 {}：{e}", old.shell.name)),
         }

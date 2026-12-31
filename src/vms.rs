@@ -15,7 +15,7 @@ use crate::bar::Question;
 use crate::session::Message;
 use crate::settings::Settings;
 use crate::shell::{Shell, WSL, in_machine, is_name};
-use crate::{App, Then, paths, save, type_into, update};
+use crate::{App, Then, save, type_into, update};
 
 /// In MB, of a new machine. A smaller one cannot start.
 pub const LEAST_MEMORY: u32 = 512;
@@ -137,20 +137,23 @@ pub fn run(machine: &str, args: &[&str]) -> Command {
     command
 }
 
-/// What to type in a machine to run a script of Windows, the way vm.exe does it in a new one: without the line ends of
-/// Windows, and in the folder of the script.
-fn init(script: &str, machine: Shell, drive: &str) -> Option<String> {
-    let script = paths::linux(script, machine, drive)?;
-    let [folder, name] = [paths::parent(&script), script.rsplit('/').next()?].map(|path| paths::quoted(path, machine));
-    Some(format!(r"cd {folder} && sed 's/\r$//' <{name} >/tmp/vm-init.sh && bash /tmp/vm-init.sh"))
+/// What vm.exe has to do before a pane has a shell.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Task {
+    New(New),
+    /// Run this script in a machine that is there. Empty for the one that it had the last time.
+    Init(String),
 }
 
-/// Starts the machine, and makes it first if it is new. Does not say yet what to run there.
+/// Starts the machine, and does the task first if there is one. Does not say yet what to run there.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn shell(machine: &str, folder: &str, new: Option<&New>) -> Command {
+pub fn shell(machine: &str, folder: &str, task: Option<&Task>) -> Command {
     let mut command = command(&program());
-    match new {
-        Some(new) => command.args(new.args()),
+    match task {
+        Some(Task::New(new)) => command.args(new.args()),
+        Some(Task::Init(script)) => {
+            command.args(["init", machine]).args(Some(script).filter(|script| !script.is_empty())).arg("--")
+        }
         None => command.args(["shell", machine]),
     };
     command.args(in_machine(folder));
@@ -203,6 +206,14 @@ pub struct Machine {
     pub drive: String,
     /// Whether it gets its new CPUs or memory when it starts again.
     pub resized: bool,
+    /// How far its init script is: "running", "unfinished", "done", or nothing if it has none.
+    pub init: String,
+}
+
+impl Machine {
+    pub fn state(&self) -> &'static str {
+        if self.init == "unfinished" { "初始化沒做完" } else { self.power.name() }
+    }
 }
 
 /// A port of a machine that Windows reaches at localhost.
@@ -233,6 +244,7 @@ fn machines(json: &str) -> Option<Vec<Machine>> {
             used: m["usedGB"].as_f64()?,
             drive: m["drive"].as_str()?.into(),
             resized: m["resized"].as_bool()?,
+            init: m["init"].as_str().unwrap_or_default().into(),
         })
     };
     list.as_array()?.iter().map(machine).collect()
@@ -314,7 +326,7 @@ impl Notice {
             ("error", "qemu") => format!("QEMU 沒有準備好：{first}"),
             ("error", "download") => format!("下載 Linux 失敗：{first}"),
             ("error", "init") => {
-                format!("初始化腳本失敗，{machine} 還留著。改好後在它的「調整」裡再執行一次：{first}")
+                format!("初始化腳本失敗，{machine} 還留著。在「管理虛擬機」按它的「重跑初始化」：{first}")
             }
             ("error", "interrupted") => format!("{machine} 還沒開好就被關掉了"),
             ("error", "still on") => format!("{machine} 過了 90 秒還沒關機"),
@@ -457,6 +469,8 @@ pub enum Order {
     Script,
     /// Choose a script and run it in a machine that is there.
     Init(String),
+    /// Run the script that the machine had the last time.
+    InitAgain(String),
     Make,
     Type(Option<Field>),
     AddPort,
@@ -807,6 +821,7 @@ impl App {
             Order::Init(name) => {
                 self.choose_file(CHOOSE_SCRIPT, SCRIPTS, move |path| Answer::Init(name, path));
             }
+            Order::InitAgain(name) => self.init(&name, String::new()),
             Order::Make => self.make(),
             Order::Type(field) => vms.typing = field,
             Order::AddPort => {
@@ -862,7 +877,12 @@ impl App {
             new.name = self.vms.free_name();
         }
         (self.vms.new, self.vms.typing) = (None, None);
-        self.open_new(Shell::machine(&new.name), "", Some(&new));
+        self.open_new(Shell::machine(&new.name.clone()), "", Some(&Task::New(new)));
+    }
+
+    /// Run a script in a tab of its own, which shows what it writes and then has a shell in the machine.
+    fn init(&mut self, name: &str, script: String) {
+        self.open_new(Shell::machine(name), "", Some(&Task::Init(script)));
     }
 
     pub fn vms_key(&mut self, event_loop: &ActiveEventLoop, field: Field, key: &Key, command: bool) {
@@ -883,9 +903,9 @@ impl App {
         let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) else { return };
         let text = notice.say(session.shell.name);
         if notice.event == "starting" {
-            session.new = None;
+            session.task = None;
         }
-        if notice.outdated() && session.new.is_some() {
+        if notice.outdated() && session.task.is_some() {
             self.update_vm(id);
         } else if notice.failed() {
             session.problem = text;
@@ -893,7 +913,7 @@ impl App {
             if notice.code == NO_QEMU {
                 self.vms.waiting.push(Later::Pane(id));
                 self.ask_for_qemu(String::new());
-            } else if let Some(new) = session.new.take() {
+            } else if let Some(Task::New(new)) = session.task.take() {
                 self.vms.new.get_or_insert(new);
             }
         } else if notice.event == "warning" {
@@ -902,7 +922,7 @@ impl App {
             session.view.note = text;
         }
         self.dirty = true;
-        if matches!(notice.event.as_str(), "starting" | "ready" | "error") {
+        if matches!(notice.event.as_str(), "starting" | "ready" | "init" | "done" | "error") {
             self.read_vms();
         }
     }
@@ -1014,18 +1034,7 @@ impl App {
                     new.script = path.to_string_lossy().into_owned();
                 }
             }
-            Answer::Init(name, path) => {
-                let shell = Shell::machine(&name);
-                let drive = self.vms.find(&name).map_or("", |machine| &machine.drive);
-                if let Some(command) = init(&path.to_string_lossy(), shell, drive) {
-                    if let Some(session) = self.open(shell, "") {
-                        session.first = Some(command + "\r");
-                    }
-                } else {
-                    let problem = "虛擬機看不到這個腳本，先把它複製到 C 槽，再選一次。";
-                    self.vms.failed = Some((name, problem.into()));
-                }
-            }
+            Answer::Init(name, path) => self.init(&name, path.to_string_lossy().into_owned()),
         }
         self.repaint_bar();
     }
@@ -1055,7 +1064,7 @@ mod tests {
 
     #[test]
     fn the_lists_of_vm_are_read_and_other_text_is_not() {
-        let dev = r#"[{"name":"dev","system":"debian","state":"running","cpus":2,"memoryMB":2048,"usedGB":4.5,"diskGB":20,"drive":"V:","resized":true}]"#;
+        let dev = r#"[{"name":"dev","system":"debian","state":"running","cpus":2,"memoryMB":2048,"usedGB":4.5,"diskGB":20,"drive":"V:","resized":true,"init":"done"}]"#;
         let size = Size { cpus: 2, memory: 2048, disk: 20 };
         let machine = Machine {
             name: "dev".into(),
@@ -1065,9 +1074,11 @@ mod tests {
             used: 4.5,
             drive: "V:".into(),
             resized: true,
+            init: "done".into(),
         };
         assert_eq!(machines(dev), Some(vec![machine]));
         assert_eq!(machines(&dev.replace("running", "waiting for disk space")).unwrap()[0].power, Power::Full);
+        assert_eq!(machines(&dev.replace(r#","init":"done""#, "")).unwrap()[0].init, "", "vm 0.3.2 does not say it");
         assert_eq!(machines("[]"), Some(Vec::new()));
         for other in ["", "NAME STATE", r#"{"name":"dev"}"#, r#"[{"name":"dev"}]"#, &dev.replace("dev", "$(x)")] {
             assert_eq!(machines(other), None, "{other}");
@@ -1095,13 +1106,13 @@ mod tests {
     }
 
     #[test]
-    fn a_script_runs_in_its_folder_if_the_machine_can_see_it() {
-        let typed = |path: &str| init(path, Shell::machine("dev"), "V:");
-        let run = r"sed 's/\r$//' <init.sh >/tmp/vm-init.sh && bash /tmp/vm-init.sh";
-        assert_eq!(typed(r"C:\a b\init.sh"), Some(format!("cd '/mnt/c/a b' && {run}")));
-        assert_eq!(typed(r"V:\init.sh"), Some(format!("cd / && {run}")));
-        assert!(typed(r"C:\$(x).sh").unwrap().contains("<'$(x).sh' "));
-        assert_eq!([r"D:\init.sh", r"\\server\share\init.sh"].map(typed), [None, None]);
+    fn a_script_runs_before_the_shell_and_again_without_its_name() {
+        let args = |script: &str| {
+            let command = shell("dev", "", Some(&Task::Init(script.into())));
+            command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(args(r"D:\a b\init.sh")[..5], ["--json", "init", "dev", r"D:\a b\init.sh", "--"]);
+        assert_eq!(args("")[..4], ["--json", "init", "dev", "--"]);
     }
 
     #[test]
@@ -1219,6 +1230,7 @@ mod tests {
                 used: 1.0,
                 drive: String::new(),
                 resized: false,
+                init: String::new(),
             };
             vms.machines.get_or_insert_default().push(new);
         }

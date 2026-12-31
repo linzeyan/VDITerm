@@ -165,7 +165,7 @@ fn gigabytes(memory: u32) -> String {
 
 fn describe(ui: &mut Ui, shown: &Shown, machine: &Machine, field: &mut Rect, order: &mut Option<Order>) {
     let (theme, vms) = (shown.settings.theme, shown.vms);
-    let Machine { name, system, power, size, used, .. } = machine;
+    let Machine { name, system, power, size, used, init, .. } = machine;
     let (on, open) = (*power != Power::Off, vms.shown.as_ref() == Some(name));
 
     let at = line(ui, 24.0);
@@ -190,6 +190,11 @@ fn describe(ui: &mut Ui, shown: &Shown, machine: &Machine, field: &mut Rect, ord
         let Size { cpus, memory, disk } = *size;
         let about = format!("{system} · {cpus} CPU · {} · 硬碟 {used:.1}／{disk} GB", gigabytes(memory));
         note(ui, INSIDE, &about, MUTED);
+        match init.as_str() {
+            "running" => note(ui, INSIDE, "正在執行初始化腳本…", BRIGHT),
+            "unfinished" => note(ui, INSIDE, "初始化腳本沒有做完。", WRONG),
+            _ => {}
+        }
         if let Some((_, problem)) = vms.failed.as_ref().filter(|(machine, _)| machine == name) {
             note(ui, INSIDE, problem, WRONG);
         }
@@ -206,6 +211,14 @@ fn describe(ui: &mut Ui, shown: &Shown, machine: &Machine, field: &mut Rect, ord
     }
     if act(ui, theme, id(name, "調整"), third, if open { "收起" } else { "調整" }, true) {
         *order = Some(Order::Show(name.clone()));
+    }
+    let idle = work.is_none() && init != "running";
+    let rerun = |ui: &mut Ui, at| act(ui, theme, id(name, "重跑初始化"), at, "重跑初始化", idle);
+    if init == "unfinished" {
+        let at = line(ui, ROW);
+        if rerun(ui, at) {
+            *order = Some(Order::InitAgain(name.clone()));
+        }
     }
     if !open {
         return;
@@ -258,8 +271,16 @@ fn describe(ui: &mut Ui, shown: &Shown, machine: &Machine, field: &mut Rect, ord
     }
 
     ui.add_space(GAP);
-    let at = line(ui, ROW);
-    if act(ui, theme, id(name, "執行初始化腳本"), at, "執行初始化腳本", work.is_none()) {
+    let mut at = line(ui, ROW);
+    if init == "done" {
+        let [left, right] = columns(at);
+        if rerun(ui, left) {
+            *order = Some(Order::InitAgain(name.clone()));
+        }
+        at = right;
+    }
+    let text = if init.is_empty() { "執行初始化腳本" } else { "執行別的腳本" };
+    if act(ui, theme, id(name, "執行初始化腳本"), at, text, idle) {
         *order = Some(Order::Init(name.clone()));
     }
     let [cut, delete] = columns(line(ui, ROW));

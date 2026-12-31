@@ -13,7 +13,7 @@ use crate::direct::Direct;
 use crate::emoji;
 use crate::history::History;
 use crate::shell::{Report, Shell};
-use crate::vms::New;
+use crate::vms::Task;
 
 /// How much output the terminal gets before the history takes rows from it. In so little the terminal does not need
 /// more rows than it has, and uses those that are still in the processor's cache.
@@ -30,11 +30,11 @@ pub enum Inner {
 }
 
 impl Inner {
-    /// `new` is for a virtual machine that has to be made first.
-    pub fn open(shell: Shell, folder: &str, new: Option<&New>, size: WindowSize) -> io::Result<Self> {
+    /// `task` is for a virtual machine that is not ready for a shell yet.
+    pub fn open(shell: Shell, folder: &str, task: Option<&Task>, size: WindowSize) -> io::Result<Self> {
         #[cfg(windows)]
         if shell.is_machine() {
-            return Direct::new(crate::vms::shell(shell.name, folder, new), true, size).map(Self::Direct);
+            return Direct::new(crate::vms::shell(shell.name, folder, task), true, size).map(Self::Direct);
         }
         #[cfg(windows)]
         if shell == crate::shell::WSL {
@@ -46,7 +46,7 @@ impl Inner {
             }
             return Direct::new(wsl, false, size).map(Self::Direct);
         }
-        let _ = new;
+        let _ = task;
         tty::new(&shell.options(folder)?, size, 0).map(Self::Console)
     }
 

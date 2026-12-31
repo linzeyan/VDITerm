@@ -2021,13 +2021,24 @@ mod windows {
         shot(hwnd, "again");
         // As an editor of Windows saves it.
         let script = format!("{shots}\\init it.sh");
-        std::fs::write(&script, "pwd >ran-in\r\n").unwrap();
+        std::fs::write(&script, "pwd >ran-in\r\nexit 3\r\n").unwrap();
         click(hwnd, right - 180, 428);
         slowly(&|| !asking(child.id()).1.is_null());
         choose_file(asking(child.id()), &script);
         let ran = slowly(&|| read("ran-in") == in_wsl(shots));
         checks.check("an init script runs in a machine that is there, in its own folder", ran);
-        shot(hwnd, "init-script");
+        let init = |state: &str| list().contains(&format!(r#""init":"{state}""#));
+        checks.soon("one that fails is unfinished", || init("unfinished"));
+        wait(1500);
+        shot(hwnd, "init-script-failed");
+        std::fs::write(&script, "sleep 4; echo again >ran-in\r\n").unwrap();
+        click(hwnd, right - 180, 226);
+        checks.soon("a click runs it again", || init("running"));
+        wait(600);
+        shot(hwnd, "init-script-runs-again");
+        checks.check("without asking which one", slowly(&|| read("ran-in") == "again" && init("done")));
+        wait(1500);
+        shot(hwnd, "init-script-is-done");
         click(hwnd, right - 106, 466);
         shot(hwnd, "asks-before-it-deletes");
         key(hwnd, '\n');

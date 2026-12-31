@@ -24,7 +24,7 @@ use crate::selection::{Kind, Selection};
 use crate::settings::Settings;
 use crate::shell::{Report, Shell, State};
 use crate::update;
-use crate::vms::{self, New, Notice};
+use crate::vms::{self, Notice, Task};
 
 /// What the window hears from other threads.
 pub enum Message {
@@ -97,8 +97,8 @@ pub struct Session {
     pub problem: Option<String>,
     /// Whether its program could not even be started.
     pub failed: bool,
-    /// The virtual machine that it had to make first.
-    pub new: Option<New>,
+    /// What its virtual machine needs first.
+    pub task: Option<Task>,
     /// The drive that its virtual machine is for Windows, or nothing.
     pub drive: String,
     /// Lock this before `history`.
@@ -113,7 +113,7 @@ impl Session {
         id: usize,
         shell: Shell,
         folder: &str,
-        new: Option<&New>,
+        task: Option<&Task>,
         size: WindowSize,
         settings: &Settings,
         app: EventLoopProxy<Message>,
@@ -126,7 +126,7 @@ impl Session {
         let term = Arc::new(FairMutex::new(Term::new(config(settings), &grid(size), proxy())));
         let history = Arc::new(Mutex::new(History::new(size.num_cols as usize, settings.scrollback)));
         // The pane stays, or the window would not open while the program is away.
-        let (mut pty, problem) = match Inner::open(shell, folder, new, size) {
+        let (mut pty, problem) = match Inner::open(shell, folder, task, size) {
             Ok(pty) => (pty, None),
             Err(e) => (Inner::stand_in(size)?, Some(format!("無法啟動 {}：{e}，可以從「∨」開別的 shell", shell.name))),
         };
@@ -155,7 +155,7 @@ impl Session {
             first: None,
             failed: problem.is_some(),
             problem,
-            new: new.cloned(),
+            task: task.cloned(),
             drive: String::new(),
             term,
             history,

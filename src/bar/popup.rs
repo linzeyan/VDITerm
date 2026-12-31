@@ -82,7 +82,7 @@ pub fn show(
                 Some(Entry {
                     icon: MACHINE,
                     name: &machine.name,
-                    keys: machine.power.name().into(),
+                    keys: machine.state().into(),
                     bold: shown.settings.shell == Shell::machine(&machine.name),
                     usable: true,
                     action: Action::Open(Shell::machine(&machine.name)),

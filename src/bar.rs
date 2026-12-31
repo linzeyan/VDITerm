@@ -1563,7 +1563,16 @@ mod tests {
     fn machine(name: &str, power: Power) -> Machine {
         let size = Size { cpus: 2, memory: 2048, disk: 20 };
         let system = "Ubuntu".into();
-        Machine { name: name.into(), system, power, size, used: 4.4, drive: String::new(), resized: false }
+        Machine {
+            name: name.into(),
+            system,
+            power,
+            size,
+            used: 4.4,
+            drive: String::new(),
+            resized: false,
+            init: String::new(),
+        }
     }
 
     #[test]
@@ -1709,6 +1718,18 @@ mod tests {
         assert!(rig.bar.egui.read_response(id("dev", "移除 80")).is_none(), "it comes and goes with its program");
         assert_eq!(rig.click(id("", "port"), LEFT), act(Order::Type(Some(Field::Port))));
         assert_eq!(rig.click(id("dev", "執行初始化腳本"), LEFT), act(Order::Init("dev".into())));
+        assert!(rig.bar.egui.read_response(id("dev", "重跑初始化")).is_none(), "it has no script yet");
+        for init in ["unfinished", "done"] {
+            rig.vms.machines.as_mut().unwrap()[0].init = init.into();
+            rig.draw();
+            assert_eq!(rig.click(id("dev", "重跑初始化"), LEFT), act(Order::InitAgain("dev".into())), "{init}");
+            assert_eq!(rig.click(id("dev", "執行初始化腳本"), LEFT), act(Order::Init("dev".into())), "{init}");
+        }
+        rig.vms.machines.as_mut().unwrap()[0].init = "running".into();
+        (0..2).for_each(|_| assert_eq!(rig.draw(), None));
+        for what in ["重跑初始化", "執行初始化腳本"] {
+            assert!(rig.bar.egui.read_response(id("dev", what)).is_none(), "not twice at the same time: {what}");
+        }
         assert_eq!(rig.click(id("dev", "強制關機"), LEFT), act(Order::Cut("dev".into())));
         assert_eq!(rig.click(id("dev", "刪除"), LEFT), act(Order::Delete("dev".into())));
 

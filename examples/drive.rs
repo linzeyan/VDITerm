@@ -1193,7 +1193,8 @@ mod windows {
         let place = |name: &str| std::env::current_exe().expect("this program").with_file_name(name);
         let told = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
         let log = std::fs::OpenOptions::new().create(true).append(true).open(place(VM_LOG));
-        writeln!(log.expect("a file for that"), "{told}").expect("write it down");
+        // In one piece: two of them can run at the same time.
+        log.expect("a file for that").write_all((told.clone() + "\n").as_bytes()).expect("write it down");
         let new = place(VM_UPDATED).exists();
         match told.split(' ').next().unwrap_or_default() {
             "version" => println!(r#"{{"version":"{}"}}"#, if new { "0.3.0" } else { "0.2.0" }),

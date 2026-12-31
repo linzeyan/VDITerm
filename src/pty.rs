@@ -425,7 +425,7 @@ mod tests {
             let rig = Rig::new(Inner::open(shell, "C:\\Windows", None, SIZE, "").unwrap());
             rig.wait("prompt", |rig| rig.report.lock().unwrap().prompted);
             rig.run(&format!("{show} \"{}\"", text.display()));
-            assert!(rig.text().contains("shown "));
+            rig.wait("the file", |rig| rig.text().contains("shown "));
             std::thread::sleep(Duration::from_millis(500));
             assert_eq!(rig.term.lock().mode().contains(TermMode::BRACKETED_PASTE), knows, "{}", shell.name);
         }

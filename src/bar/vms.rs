@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::vms::{
-    Field, ITSELF, LARGEST_DISK, LEAST_DISK, LEAST_MEMORY, Machine, New, Port, Power, SYSTEMS, Size, USER, all_cpus,
-    all_memory,
+    About, Field, ITSELF, LARGEST_DISK, LEAST_DISK, LEAST_MEMORY, Machine, New, Port, Power, SYSTEMS, Size, USER,
+    all_cpus, all_memory,
 };
 
 const INSIDE: f32 = 12.0;
@@ -71,10 +71,10 @@ pub fn programs(ui: &mut Ui, shown: &Shown) -> Option<Order> {
         None => {}
     }
     let [left, right] = halves(row(ui, ROW), GAP);
-    let (text, ours, usable) = match vms.downloaded {
-        Some(_) if chosen => ("改用下載的", false, true),
-        Some(_) => ("下載的 vm.exe", true, true),
-        None => ("下載 vm.exe", false, vms.work(ITSELF).is_none()),
+    let (text, ours, usable) = match (vms.downloaded, chosen) {
+        (true, true) => ("改用下載的", false, true),
+        (true, false) => ("下載的 vm.exe", true, true),
+        (false, _) => ("下載 vm.exe", false, vms.work(ITSELF).is_none()),
     };
     if offer(ui, theme, id(FORM, "下載"), left, text, ours, usable) && !ours {
         order = Some(Order::Download);
@@ -83,12 +83,27 @@ pub fn programs(ui: &mut Ui, shown: &Shown) -> Option<Order> {
     if offer(ui, theme, id(FORM, "路徑"), right, text, chosen, true) {
         order = Some(Order::Program);
     }
-    let version = vms.downloaded.as_ref().filter(|version| ours && !version.is_empty());
     if chosen {
         let at = row(ui, LINE);
         write_end(ui, at, &shown.settings.vm_program, MUTED);
-    } else if let Some(version) = version {
-        note(ui, 0.0, &format!("版本 {version}"), MUTED);
+    }
+    if let Some(About { version, updates }) = &vms.about {
+        let [left, right] = halves(row(ui, ROW), GAP);
+        if let Some(on) = *updates {
+            ui.painter().rect_filled(left, ROUND, color(theme.background));
+            let value = Some(if on { "開" } else { "關" });
+            if button_as(ui, id(FORM, "自動更新"), left, "自動更新", value, on, hover_color(theme)).clicked() {
+                order = Some(Order::Updates(!on));
+            }
+        }
+        if offer(ui, theme, id(FORM, "檢查更新"), right, "檢查更新", false, vms.work(ITSELF).is_none()) {
+            order = Some(Order::Update);
+        }
+        let newest = if vms.newest { "，已經是最新版" } else { "" };
+        if !version.is_empty() {
+            note(ui, 0.0, &format!("vm.exe 版本 {version}{newest}"), MUTED);
+        }
+        note(ui, 0.0, "自動更新只在有虛擬機開著時檢查，每天一次。", MUTED);
     }
     news(ui, vms);
     order

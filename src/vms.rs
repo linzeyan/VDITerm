@@ -64,14 +64,22 @@ fn beside() -> PathBuf {
     std::env::current_exe().map(|own| own.with_file_name("vm.exe")).unwrap_or_default()
 }
 
-/// The version of a vm.exe, if it is there. Empty if it is too old to know that.
-fn version(program: &Path) -> Option<String> {
+/// What a vm.exe says about itself, which an old one does not.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct About {
+    pub version: String,
+    /// Whether it updates itself.
+    pub updates: Option<bool>,
+}
+
+/// None if there is no such file.
+fn about(program: &Path) -> Option<About> {
     if !program.is_file() {
         return None;
     }
     let out = command(program).arg("version").stdin(Stdio::null()).output();
     let json: Value = out.ok().and_then(|out| serde_json::from_slice(&out.stdout).ok()).unwrap_or_default();
-    Some(json["version"].as_str().unwrap_or_default().into())
+    Some(About { version: json["version"].as_str().unwrap_or_default().into(), updates: json["updates"].as_bool() })
 }
 
 /// Whether vm.exe says that it has no QEMU.
@@ -99,14 +107,16 @@ fn no_qemu(notice: &Notice, told: &str) -> Option<String> {
     }
 }
 
-/// Why a vm.exe that was told to update itself is not newer now, if so.
-fn not_newer(done: Result<String, Notice>, before: Option<String>, now: Option<String>) -> Option<String> {
+/// What to say after vm.exe was told to update itself, if that did not help: whether it is newer now, or why it failed.
+/// `needed` is for a new machine, which the vm.exe from before does not know.
+fn not_updated(done: &Result<bool, String>, needed: bool) -> Option<String> {
     let why = match done {
-        Err(notice) => notice.say(ITSELF).unwrap_or_default(),
-        Ok(_) if now == before => "還沒有新版本".into(),
+        Err(why) => why,
+        Ok(false) if needed => "還沒有新版本",
         Ok(_) => return None,
     };
-    Some(format!("這個 vm.exe 太舊，不能新增虛擬機。更新失敗：{why}"))
+    let old = if needed { "這個 vm.exe 太舊，不能新增虛擬機。" } else { "" };
+    Some(format!("{old}更新失敗：{why}"))
 }
 
 fn command(program: &Path) -> Command {
@@ -349,8 +359,8 @@ fn ask(args: &[String], hear: impl Fn(Notice)) -> Result<String, Notice> {
 
 /// What the threads tell the window.
 pub enum Answer {
-    /// The version of the vm.exe next to ours, and what the one in use says.
-    Machines(Option<String>, Result<Vec<Machine>, String>),
+    /// Whether there is a vm.exe next to ours, and what the one in use says.
+    Machines(bool, Option<About>, Result<Vec<Machine>, String>),
     Ports(String, Result<Vec<Port>, String>),
     /// How far it is with a machine.
     Working(String, String),
@@ -359,8 +369,10 @@ pub enum Answer {
     /// How the download of vm.exe ended, and what was set when it began: whether to have machines, and with which.
     Downloaded(Result<(), String>, (bool, String)),
     NoQemu,
-    /// Updating vm.exe ended. Why it is still too old, if so.
-    Updated(Option<String>),
+    /// Updating vm.exe ended: whether it is newer now, or why that failed.
+    Updated(Result<bool, String>),
+    /// It updates itself from now on, or not any more. Why that could not be set, if so.
+    Switched(Option<String>),
     /// The user chose vm.exe, the script for a new machine or for this one, or QEMU and what is waiting for that.
     Program(PathBuf),
     Script(PathBuf),
@@ -425,6 +437,10 @@ pub enum Order {
     Program,
     /// Use the vm.exe next to ours, and download it first if it is not there.
     Download,
+    /// Let vm.exe look for a newer version now.
+    Update,
+    /// Let vm.exe update itself, or not.
+    Updates(bool),
     /// Open a tab in a machine.
     Open(String),
     /// Show more about a machine, or less.
@@ -450,8 +466,11 @@ pub enum Order {
 /// What is known about the machines, and what the user is doing with them.
 #[derive(Default)]
 pub struct Vms {
-    /// The version of the vm.exe next to ours, if there is one.
-    pub downloaded: Option<String>,
+    /// Whether there is a vm.exe next to ours.
+    pub downloaded: bool,
+    pub about: Option<About>,
+    /// Whether vm.exe just found that there is no newer version of it.
+    pub newest: bool,
     /// None until vm.exe has answered.
     pub machines: Option<Vec<Machine>>,
     /// Why they are not known.
@@ -567,7 +586,7 @@ impl App {
             const OLD: &str = "這個 vm.exe 不能用，可能是舊的版本";
             let all = ask(&["ls".into()], drop).map_err(|e| if e.code == FOREIGN { OLD.into() } else { e.text });
             let all = all.and_then(|json| machines(&json).ok_or_else(|| OLD.into()));
-            tell(Answer::Machines(version(&beside()), all));
+            tell(Answer::Machines(beside().is_file(), about(&program()), all));
             if let Some(name) = shown {
                 let all = ask(&["port".into(), name.clone()], drop).map_err(|e| e.say(&name).unwrap_or_default());
                 tell(Answer::Ports(name, all.map(|json| ports(&json).unwrap_or_default())));
@@ -687,6 +706,13 @@ impl App {
     /// The vm.exe in use is too old for what this pane wants. Let it update itself, and then start the pane once more.
     fn update_vm(&mut self, pane: usize) {
         self.vms.waiting.push(Later::Pane(pane));
+        self.update_vm_now();
+        let now = self.vms.work(ITSELF).unwrap_or_default().to_string();
+        self.tell_waiting(&now);
+        self.repaint_bar();
+    }
+
+    fn update_vm_now(&mut self) {
         if self.vms.work(ITSELF).is_none() {
             self.vms.begin(ITSELF, "正在更新 vm.exe…");
             self.vms_thread(|tell| {
@@ -695,14 +721,11 @@ impl App {
                         tell(Answer::Working(ITSELF.into(), text));
                     }
                 };
-                let before = version(&program());
-                let done = ask(&["update".into()], hear);
-                tell(Answer::Updated(not_newer(done, before, version(&program()))));
+                let before = about(&program());
+                let done = ask(&["update".into()], hear).map(|_| about(&program()) != before);
+                tell(Answer::Updated(done.map_err(|e| e.say(ITSELF).unwrap_or_default())));
             });
         }
-        let now = self.vms.work(ITSELF).unwrap_or_default().to_string();
-        self.tell_waiting(&now);
-        self.repaint_bar();
     }
 
     /// Say in the panes that wait for QEMU or a newer vm.exe how far it is.
@@ -742,6 +765,11 @@ impl App {
                 self.change(Settings { vm_program: String::new(), ..self.settings.clone() });
             }
             Order::Download => self.get_vm(),
+            Order::Update => self.update_vm_now(),
+            Order::Updates(on) => self.vms_thread(move |tell| {
+                let set = ask(&["update".into(), if on { "on" } else { "off" }.into()], drop);
+                tell(Answer::Switched(set.err().and_then(|e| e.say(ITSELF))));
+            }),
             Order::Open(name) => drop(self.open(Shell::machine(&name), "")),
             Order::Show(name) => {
                 let open = vms.shown.as_ref() != Some(&name);
@@ -881,8 +909,8 @@ impl App {
 
     pub fn hear_vms(&mut self, answer: Answer) {
         match answer {
-            Answer::Machines(downloaded, Ok(all)) => {
-                self.vms.downloaded = downloaded;
+            Answer::Machines(downloaded, about, Ok(all)) => {
+                (self.vms.downloaded, self.vms.about) = (downloaded, about);
                 for session in self.sessions.iter_mut().filter(|s| s.shell.is_machine()) {
                     let machine = all.iter().find(|machine| machine.name == session.shell.name);
                     session.drive = machine.map_or(String::new(), |machine| machine.drive.clone());
@@ -896,8 +924,8 @@ impl App {
                     self.change(Settings { shell, ..self.settings.clone() });
                 }
             }
-            Answer::Machines(downloaded, Err(problem)) => {
-                self.vms.downloaded = downloaded;
+            Answer::Machines(downloaded, about, Err(problem)) => {
+                (self.vms.downloaded, self.vms.about) = (downloaded, about);
                 (self.vms.machines, self.vms.problem) = (None, Some(problem));
             }
             Answer::Ports(name, ports) if self.vms.shown.as_ref() == Some(&name) => match ports {
@@ -945,8 +973,14 @@ impl App {
                 }
                 self.read_vms();
             }
-            Answer::Updated(problem) => {
+            Answer::Switched(problem) => {
+                self.vms.failed = problem.map(|why| (ITSELF.into(), why));
+                self.read_vms();
+            }
+            Answer::Updated(done) => {
                 self.vms.work.retain(|(machine, _)| machine != ITSELF);
+                self.vms.newest = done.is_ok();
+                let problem = not_updated(&done, !self.vms.waiting.is_empty());
                 self.stop_waiting(problem.as_deref());
                 if problem.is_some() {
                     self.vms.waiting.clear();
@@ -1098,13 +1132,13 @@ mod tests {
         assert!(outdated(r#"{"event":"error","text":"usage"}"#));
         assert!(!outdated(r#"{"event":"error","code":"download","text":"no network"}"#));
 
-        let version = |text: &str| Some(text.to_string());
-        assert_eq!(not_newer(Ok(String::new()), version("0.2.0"), version("0.3.0")), None);
-        let same = not_newer(Ok(String::new()), version("0.2.0"), version("0.2.0"));
+        assert_eq!(not_updated(&Ok(true), true), None);
+        let same = not_updated(&Ok(false), true);
         assert!(same.is_some_and(|why| why.contains("還沒有新版本")), "it would be tried again and again");
-        let failure = Notice::read(r#"{"event":"error","text":"no network\nx"}"#);
-        let failed = not_newer(Err(failure), version("0.2.0"), version("0.2.0"));
-        assert!(failed.is_some_and(|why| why.ends_with("更新失敗：no network")));
+        assert_eq!(not_updated(&Ok(false), false), None, "the user only wanted to know");
+        let failed = |needed| not_updated(&Err("no network".into()), needed).unwrap();
+        assert!(failed(true).contains("太舊") && failed(true).ends_with("更新失敗：no network"));
+        assert_eq!(failed(false), "更新失敗：no network");
     }
 
     #[test]
@@ -1140,12 +1174,15 @@ mod tests {
             let make = r#"mkdir -p "${1%/*}"; printf '#!/bin/sh\n%s\n' "$2" >"$1"; chmod +x "$1""#;
             let made = Command::new("sh").args(["-c", make, "sh"]).arg(&path).arg(does).status();
             assert!(made.unwrap().success());
-            version(&path)
+            about(&path)
         };
-        let new = r#"[ "$*" = "--json version" ] && echo '{"version":"0.2.0"}'"#;
-        assert_eq!(program("new", new).as_deref(), Some("0.2.0"));
-        assert_eq!(program("old", "echo usage >&2; exit 2").as_deref(), Some(""));
-        assert_eq!(version(&folder.join("none")), None);
+        let says = |json: &str| format!(r#"[ "$*" = "--json version" ] && echo '{json}'"#);
+        let about_it = |version: &str, updates| Some(About { version: version.into(), updates });
+        let off = program("off", &says(r#"{"version":"0.4.0","updates":false}"#));
+        assert_eq!(off, about_it("0.4.0", Some(false)));
+        assert_eq!(program("older", &says(r#"{"version":"0.2.0"}"#)), about_it("0.2.0", None));
+        assert_eq!(program("oldest", "echo usage >&2; exit 2"), Some(About::default()));
+        assert_eq!(about(&folder.join("none")), None);
         std::fs::remove_dir_all(folder).unwrap();
     }
 

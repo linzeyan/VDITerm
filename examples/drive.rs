@@ -1884,9 +1884,19 @@ mod windows {
         key(hwnd, '\x1b');
         checks.check("without QEMU the machines stay on", answered() && on());
         shot(hwnd, "settings-with-machines");
+        let vm_settings = || std::fs::read_to_string(&chosen).unwrap_or_default();
+        click(hwnd, right - 262, 442);
+        checks.soon("vm.exe can be told not to update itself", || vm_settings().contains(r#""updatesOff": true"#));
+        wait(600);
+        shot(hwnd, "vm-does-not-update-itself");
+        click(hwnd, right - 262, 442);
+        checks.soon("and to do it again", || chosen.exists() && !vm_settings().contains("updatesOff"));
+        click(hwnd, right - 95, 442);
+        wait(1500);
+        shot(hwnd, "vm-is-the-newest");
         let place = || color(hwnd, right - 330, 366);
         let settings_place = place();
-        click(hwnd, right - 180, 468);
+        click(hwnd, right - 180, 532);
         checks.check("the settings lead to the machines", until(|| place() != settings_place));
         shot(hwnd, "machines-from-the-settings");
         click(hwnd, right - 328, 60);
@@ -1912,7 +1922,7 @@ mod windows {
         wait(3000);
         shot(hwnd, "downloading-qemu");
         drop(closed);
-        until(|| chosen.exists());
+        until(|| vm_settings().contains("qemu"));
         wait(1500);
         shot(hwnd, "starting");
         // The mirror can be ten times slower than usual.

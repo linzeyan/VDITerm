@@ -1088,7 +1088,7 @@ mod tests {
     use super::*;
     use crate::shell::{CMD, GIT_BASH};
     use crate::shortcuts::Chord;
-    use crate::vms::{Field, Machine, New, Port, Power, Size};
+    use crate::vms::{About, Field, Machine, New, Port, Power, Size};
     use egui::{Modifiers, PointerButton};
 
     const W: usize = 1000;
@@ -1631,7 +1631,7 @@ mod tests {
     fn the_user_changes_between_the_downloaded_vm_and_their_own() {
         let mut rig = Rig::new(1, Some(Panel::Settings), Settings { vms: true, ..Settings::default() });
         let act = |order| Some(Action::Vm(order));
-        (rig.vms.machines, rig.vms.downloaded) = (Some(Vec::new()), Some("0.1.0".into()));
+        (rig.vms.machines, rig.vms.downloaded) = (Some(Vec::new()), true);
         rig.draw();
         assert_eq!(rig.click(id("", "下載"), LEFT), None, "it is in use");
         assert_eq!(rig.click(id("", "路徑"), LEFT), act(Order::Program));
@@ -1639,6 +1639,25 @@ mod tests {
         rig.draw();
         assert_eq!(rig.click(id("", "下載"), LEFT), act(Order::Download));
         assert_eq!(rig.click(id("", "路徑"), LEFT), act(Order::Program), "another one");
+    }
+
+    #[test]
+    fn the_user_looks_for_a_newer_vm_and_turns_its_updates_off() {
+        let mut rig = Rig::new(1, Some(Panel::Settings), Settings { vms: true, ..Settings::default() });
+        let act = |order| Some(Action::Vm(order));
+        rig.vms.machines = Some(Vec::new());
+        for (updates, order) in [(true, Order::Updates(false)), (false, Order::Updates(true))] {
+            rig.vms.about = Some(About { version: "0.4.0".into(), updates: Some(updates) });
+            rig.draw();
+            assert_eq!(rig.click(id("", "自動更新"), LEFT), act(order));
+        }
+        assert_eq!(rig.click(id("", "檢查更新"), LEFT), act(Order::Update));
+        rig.vms.work = vec![(ITSELF.into(), "正在更新 vm.exe…".into())];
+        rig.vms.about = Some(About { version: "0.3.1".into(), updates: None });
+        (0..2).for_each(|_| assert_eq!(rig.draw(), None));
+        for (what, why) in [("檢查更新", "not twice"), ("自動更新", "it does not say whether that is on")] {
+            assert!(rig.bar.egui.read_response(id("", what)).is_none(), "{why}");
+        }
     }
 
     #[test]
